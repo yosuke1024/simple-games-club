@@ -39,6 +39,8 @@ function bindingsFor(options: ServerOptions): Bindings {
   };
   if (options.objectName !== null) bindings.CLUB_OBJECT_NAME = options.objectName;
   if (options.openJoin) bindings.CLUB_OPEN_JOIN = '1';
+  if (options.onlineVerificationSecret)
+    bindings.CLUB_ONLINE_VERIFICATION_SECRET = options.onlineVerificationSecret;
   if (options.setupKey !== null) bindings.CLUB_SETUP_KEY = options.setupKey;
   if (options.publicOrigin !== null) bindings.CLUB_PUBLIC_ORIGIN = options.publicOrigin;
   Object.assign(bindings, options.appLinks);

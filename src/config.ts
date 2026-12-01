@@ -107,6 +107,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     appLinks: appLinksFrom(env),
     hosting: hostingFrom(env),
     openJoin: env.CLUB_OPEN_JOIN === '1',
+    onlineVerificationSecret: blankToNull(env.CLUB_ONLINE_VERIFICATION_SECRET),
     trustProxy: env.CLUB_TRUST_PROXY !== '0',
     log: env.CLUB_LOG !== '0',
   };

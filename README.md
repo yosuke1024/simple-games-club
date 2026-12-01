@@ -127,6 +127,14 @@ server.
 
 ## Environment
 
+Club House online play optionally uses `CLUB_ONLINE_VERIFICATION_SECRET` (32+ random
+characters), shared only with the approved remote-signaling service. It authenticates the
+bounded active-membership lookup, not members or owners. Without it, service lookups fail
+closed. `GET /api/v1/online-membership` uses the existing member token; the corresponding
+`POST /api/v1/online-membership/status` uses the service secret and accepts 1–50 explicit
+member IDs. Both work at standalone and managed Trial Club endpoints. Neither changes
+record-sharing consent, grants ad exemptions, or stores the online match ledger here.
+
 The same names on both deployments — environment variables for the Node
 server, `[vars]` and secrets for the Worker. Rows marked _Node_ have no
 meaning on Workers (there is no port, no directory, no proxy in front).
