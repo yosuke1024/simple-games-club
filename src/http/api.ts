@@ -21,7 +21,8 @@ import { registerRecords } from '../api/records.js';
 import { registerSettings } from '../api/settings.js';
 import { registerJoinRequests } from '../api/joinRequests.js';
 import { registerOwnerRecords } from '../api/ownerRecords.js';
-import { bearerToken, hashToken } from '../auth/tokens.js';
+import { bearerToken, hashToken, safeEqual } from '../auth/tokens.js';
+import { registerOnlineMembership } from '../api/onlineMembership.js';
 import type { Store } from '../db/store.js';
 import { API_VERSION, DEFAULT_LIMITS, type Limits } from '../limits.js';
 import { readJsonObject, type BodySource, type JsonObject } from './body.js';
@@ -88,6 +89,7 @@ export function createApi(options: ApiOptions): Api {
   registerSettings(router, deps);
   registerJoinRequests(router, deps);
   registerOwnerRecords(router, deps);
+  registerOnlineMembership(router, deps);
 
   // In memory, per process — or per Durable Object, which is one process for
   // its club. A restart forgets the last minute; nothing worse.
@@ -120,7 +122,17 @@ export function createApi(options: ApiOptions): Api {
         const { route, params } = match;
 
         let member: Ctx['member'] = null;
-        if (route.auth !== 'none') {
+        if (route.auth === 'online-service') {
+          const token = bearerToken(request.header('authorization'));
+          const secret = config.onlineVerificationSecret;
+          if (
+            !secret ||
+            secret.length < 32 ||
+            !token ||
+            !safeEqual(hashToken(config.secret, token), hashToken(config.secret, secret))
+          )
+            throw unauthorized();
+        } else if (route.auth !== 'none') {
           const token = bearerToken(request.header('authorization'));
           member = token === null ? null : store.memberByTokenHash(hashToken(config.secret, token));
           if (member === null) throw unauthorized();

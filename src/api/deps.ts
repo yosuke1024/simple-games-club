@@ -31,6 +31,8 @@ export interface ApiConfig {
   managed?: boolean;
   /** The subscription holder's member cannot be removed by a delegated club owner. */
   managedOwnerMemberId?: string;
+  /** Server-to-server membership checks for Club House online play. Never a member token. */
+  onlineVerificationSecret?: string | null;
 }
 
 /** What every handler is handed. The request's clock travels on `Ctx.now`. */

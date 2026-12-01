@@ -38,6 +38,7 @@ export interface Env {
   CLUB_TRUST_PROXY?: string;
   /** `1` lets `POST /join` take a nickname alone (the Public deployment). */
   CLUB_OPEN_JOIN?: string;
+  CLUB_ONLINE_VERIFICATION_SECRET?: string;
   /** A JSON object overriding entries of `DEFAULT_LIMITS` (tests; a deployment that needs other numbers). */
   CLUB_LIMITS?: string;
   /**
@@ -105,5 +106,6 @@ export function apiConfigFrom(env: Env, secret: string): ApiConfig {
       .filter((origin) => origin !== ''),
     hosting,
     openJoin: env.CLUB_OPEN_JOIN === '1',
+    onlineVerificationSecret: blankToNull(env.CLUB_ONLINE_VERIFICATION_SECRET),
   };
 }

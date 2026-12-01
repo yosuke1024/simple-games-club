@@ -38,6 +38,7 @@ export async function startNodeServer(overrides: Partial<ServerOptions>): Promis
       corsOrigins: options.corsOrigins,
       hosting: options.hosting,
       openJoin: options.openJoin,
+      onlineVerificationSecret: options.onlineVerificationSecret,
       trustProxy: true,
       log: false,
       appLinks: appLinksFrom(options.appLinks),

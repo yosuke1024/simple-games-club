@@ -53,6 +53,7 @@ export interface ServerOptions {
   corsOrigins: string[];
   hosting: HostingConfig;
   openJoin: boolean;
+  onlineVerificationSecret: string | null;
   /** Workers only: the Durable Object's name (`CLUB_OBJECT_NAME`); Node ignores it. */
   objectName: string | null;
   managed: boolean;
@@ -68,6 +69,7 @@ export const DEFAULTS: ServerOptions = {
   corsOrigins: [],
   hosting: { provider: null, manageUrl: null },
   openJoin: false,
+  onlineVerificationSecret: null,
   objectName: null,
   managed: false,
   appLinks: {},

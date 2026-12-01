@@ -7,7 +7,7 @@
 import type { MemberRow } from '../db/store.js';
 import type { JsonObject } from './body.js';
 
-export type Auth = 'none' | 'member' | 'owner';
+export type Auth = 'none' | 'member' | 'owner' | 'online-service';
 export type LimitBucket = 'none' | 'ip' | 'member';
 
 export interface Ctx {
