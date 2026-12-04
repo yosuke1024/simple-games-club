@@ -85,7 +85,8 @@ CLUB_PUBLIC_ORIGIN = "https://club.pixapps.ai"
 CLUB_CORS_ORIGINS = "https://pixapps.ai"
 
 # Workers Logs: the request count is visible in the dashboard either way; this
-# keeps the object's console.error (a 500) readable. Free plan: 200,000 events
-# a day, 3 days of retention (docs/cloudflare.md).
+# keeps the object's console.error (a 500) readable. The logs allowance is that
+# of the account's plan under Cloudflare Observability pricing (from 2026-12-01);
+# the Workers Logs row of docs/cloudflare.md §2, read 2026-10-01, predates it.
 [observability]
 enabled = true
