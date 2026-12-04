@@ -387,6 +387,123 @@ describe('the floor after a Basic contract expires', { timeout: 30_000 }, () => 
   });
 });
 
+describe("a retried approval at the floor's member limit", { timeout: 30_000 }, () => {
+  const decide = (club: Club, id: string, decision = 'approve', token = club.token) =>
+    server.api(`${club.path}/join-requests/${id}/${decision}`, { token, body: {} });
+  const pendingIds = async (club: Club): Promise<string[]> => {
+    const reply = await server.api(`${club.path}/join-requests`, { token: club.token });
+    expect(reply.status).toBe(200);
+    return reply.json.map((request: { id: string }) => request.id);
+  };
+  const memberCount = async (owner: { token: string }, club: Club): Promise<number> => {
+    const reply = await server.api(`${ROOT}/owner`, { token: owner.token });
+    expect(reply.status).toBe(200);
+    return reply.json.clubs.find((item: { id: string }) => item.id === club.id).memberCount;
+  };
+  const request = async (club: Club): Promise<string> => {
+    const reply = await join(club);
+    expect(reply.status).toBe(202);
+    return reply.json.request.id;
+  };
+  /** An expired Basic holder's floor club that requires approval, with four members. */
+  async function floorOfFour(reference: string) {
+    const owner = await grant(reference);
+    const a = await create(owner, `${reference}-club`);
+    await grow(a, 4);
+    await settings(a, { visibility: 'public', approvalRequired: true });
+    await setUntil(owner, EXPIRED);
+    return { owner, a };
+  }
+
+  it('answers the retry of an approval that made the fifth member as the first time', async () => {
+    const { owner, a } = await floorOfFour('billing_retry_1');
+    const id = await request(a);
+    const first = await decide(a, id);
+    expect(first.status).toBe(200);
+    expect(first.json.status).toBe('approved');
+    expect(await memberCount(owner, a)).toBe(5);
+    const again = await decide(a, id);
+    expect(again.status).toBe(200);
+    expect(again.text).toBe(first.text);
+    expect(await memberCount(owner, a)).toBe(5);
+  });
+
+  it('refuses a pending request at five members and leaves it pending', async () => {
+    const { owner, a } = await floorOfFour('billing_retry_2');
+    const first = await request(a);
+    const second = await request(a);
+    expect((await decide(a, first)).status).toBe(200);
+    refused(await decide(a, second));
+    expect(await memberCount(owner, a)).toBe(5);
+    expect(await pendingIds(a)).toEqual([second]);
+
+    // A segment that is not an id as the club writes it is refused without asking.
+    const encoded = second.replace('_', '%5F');
+    expect(encoded).not.toBe(second);
+    refused(await decide(a, encoded));
+    refused(await decide(a, `${second}.`));
+    expect(await memberCount(owner, a)).toBe(5);
+    expect(await pendingIds(a)).toEqual([second]);
+
+    // A member who is not an owner learns nothing about the pending list.
+    const member = await decide(a, second, 'approve', a.members[1]!.token);
+    refused(member);
+    expect(member.text).not.toContain(second);
+    expect(await memberCount(owner, a)).toBe(5);
+
+    // The owner can still see it and reject it.
+    const rejected = await decide(a, second, 'reject');
+    expect(rejected.status).toBe(200);
+    expect(rejected.json.status).toBe('rejected');
+    expect(await pendingIds(a)).toEqual([]);
+  });
+
+  it("passes a decided or unknown request at five members to the club's own answer", async () => {
+    const { owner, a } = await floorOfFour('billing_retry_3');
+    const first = await request(a);
+    const second = await request(a);
+    expect((await decide(a, first)).status).toBe(200);
+    expect((await decide(a, second, 'reject')).status).toBe(200);
+    const decided = await decide(a, second);
+    expect(decided.status).toBe(409);
+    expect(decided.json.error.code).toBe('request_decided');
+    const unknown = await decide(a, 'jr_fakeunknown0');
+    expect(unknown.status).toBe(404);
+    expect(unknown.json.error.code).toBe('not_found');
+    expect(await memberCount(owner, a)).toBe(5);
+    refused(await join(a));
+  });
+
+  it('leaves the retried approval of a valid Basic contract and of a full Trial as before', async () => {
+    const owner = await grant('billing_retry_4');
+    const a = await create(owner, 'retry-valid-club');
+    await settings(a, { visibility: 'public', approvalRequired: true });
+    const id = await request(a);
+    const first = await decide(a, id);
+    expect(first.status).toBe(200);
+    expect((await decide(a, id)).text).toBe(first.text);
+    expect(await memberCount(owner, a)).toBe(2);
+
+    const key = randomBytes(32).toString('hex');
+    const trial = await server.api(`${ROOT}/trial`, { token: key, body: {} });
+    expect(trial.status).toBe(201);
+    const holder = { id: trial.json.owner.id as string, token: key };
+    const t = await create(holder, 'retry-trial-club');
+    await grow(t, 4);
+    await settings(t, { visibility: 'public', approvalRequired: true });
+    const fifth = await request(t);
+    const sixth = await request(t);
+    const admitted = await decide(t, fifth);
+    expect(admitted.status).toBe(200);
+    expect(await memberCount(holder, t)).toBe(5);
+    expect((await decide(t, fifth)).text).toBe(admitted.text);
+    const full = await decide(t, sixth);
+    expect(full.status).toBe(409);
+    expect(full.json.error.code).toBe('too_many_members');
+    expect(await memberCount(holder, t)).toBe(5);
+  });
+});
+
 describe('the stopped mark on the membership answer', { timeout: 30_000 }, () => {
   it('adds club.stopped to a stopped club and keeps answering with its members', async () => {
     const owner = await grant('billing_mark_1');

@@ -22,7 +22,16 @@ import {
 import { RateLimiter } from '../http/rateLimit.js';
 import { DEFAULT_LIMITS } from '../limits.js';
 import * as v from '../validate.js';
-import { active, FLOOR_CLUBS, FLOOR_MEMBERS, floorClubId, lapsed, markStopped } from './floor.js';
+import {
+  absentFromPending,
+  active,
+  FLOOR_CLUBS,
+  FLOOR_MEMBERS,
+  floorClubId,
+  isRequestId,
+  lapsed,
+  markStopped,
+} from './floor.js';
 import {
   AD_REMOVAL_MEMBERS,
   MANAGED_CLUB_PATH,
@@ -310,8 +319,41 @@ export function createManagedApi(options: {
             version: holder.credentialVersion,
             maxMembers: planOf(holder.plan).maxMembersPerClub,
           };
+          // At the limit an approval may be the retry of one whose answer was lost: the
+          // tenant answers a decided request again without making a member. Its own pending
+          // list, asked with the caller's credentials, says which; inside this lock no id can
+          // become pending (new ones come from joins, which take the same lock). A thrown
+          // transport error propagates, as one from describe() does: a 500 creates nothing.
+          const approval = /^\/api\/v1\/join-requests\/([^/]+)\/approve$/.exec(apiPath)?.[1];
+          const notPending = async (): Promise<boolean> => {
+            if (approval === undefined || !isRequestId(approval)) return false;
+            const url = new URL(request.url);
+            url.pathname = '/api/v1/join-requests';
+            url.search = '';
+            const pending = await transport.request(
+              club.id,
+              {
+                ...request,
+                method: 'GET',
+                url,
+                // The POST's body headers are not this request's.
+                header: (name) =>
+                  name === 'content-length' || name === 'content-type'
+                    ? undefined
+                    : request.header(name),
+                body: { contentLength: undefined, contentType: undefined, async *chunks() {} },
+                origin: `${origin}/clubs/${club.id}`,
+              },
+              credential,
+            );
+            return pending.status === 200 && absentFromPending(pending.body, approval);
+          };
           const forward = async (): Promise<ApiResponse> => {
-            if (admitAtFloor && (await transport.describe(club.id)).memberCount >= FLOOR_MEMBERS)
+            if (
+              admitAtFloor &&
+              (await transport.describe(club.id)).memberCount >= FLOOR_MEMBERS &&
+              !(await notPending())
+            )
               throw inactive();
             let hidden = false;
             // Validate before hiding: an unauthenticated PATCH cannot remove a listing.

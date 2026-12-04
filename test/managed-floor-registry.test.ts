@@ -72,6 +72,11 @@ function harness(validUntil: string) {
     credentialVersion: 1,
   });
   const calls: string[] = [];
+  // What the tenant's pending list answers, and every request that asked for it.
+  const pending: { reply: ApiResponse | Error } = {
+    reply: { status: 200, headers: {}, body: '[]' },
+  };
+  const listRequests: Array<{ request: ApiRequest; body: number }> = [];
   const reserve = (id: string, ready: boolean, memberCount = 1): ManagedClub => {
     const club: ManagedClub = {
       id,
@@ -121,6 +126,13 @@ function harness(validUntil: string) {
     }),
     request: async (id, request): Promise<ApiResponse> => {
       calls.push(`${request.method} ${id} ${request.url.pathname}`);
+      if (request.url.pathname === '/api/v1/join-requests') {
+        let body = 0;
+        for await (const chunk of request.body.chunks()) body += chunk.byteLength;
+        listRequests.push({ request, body });
+        if (pending.reply instanceof Error) throw pending.reply;
+        return pending.reply;
+      }
       const text = request.url.pathname.startsWith('/api/v1/online-membership')
         ? tenantText(id)
         : '{}';
@@ -142,7 +154,22 @@ function harness(validUntil: string) {
   return {
     store,
     calls,
+    pending,
+    listRequests,
     reserve,
+    approve: (
+      id: string,
+      segment: string,
+      query = '',
+      shape: (request: ApiRequest) => ApiRequest = (request) => request,
+    ) =>
+      api.handle(
+        shape(
+          apiRequest('POST', `/clubs/${id}/api/v1/join-requests/${segment}/approve${query}`, {}),
+        ),
+      ),
+    join: (id: string) =>
+      api.handle(apiRequest('POST', `/clubs/${id}/api/v1/join`, { nickname: 'Fake' })),
     status: (id: string) =>
       api.handle(
         apiRequest('POST', `/clubs/${id}/api/v1/online-membership/status`, {
@@ -233,5 +260,121 @@ describe('the floor club', () => {
     expect(h.store.club('c_floorstuck01')!.status).toBe('ready');
     expect(code(await h.create('another-club-1'))).toBe('subscription_inactive');
     expect(h.store.clubs(OWNER_ID)).toHaveLength(2);
+  });
+});
+
+describe('an approval at the floor club member limit', () => {
+  const FLOOR = 'c_floorfloor01';
+  const listCall = `GET ${FLOOR} /api/v1/join-requests`;
+  const approveCall = (segment: string) => `POST ${FLOOR} /api/v1/join-requests/${segment}/approve`;
+  const atLimit = () => {
+    const h = harness(EXPIRED);
+    h.reserve(FLOOR, true, 5);
+    return h;
+  };
+
+  it("asks the club's pending list as the caller, then forwards a request not in it", async () => {
+    const h = atLimit();
+    h.pending.reply = {
+      status: 200,
+      headers: {},
+      body: JSON.stringify([{ id: 'jr_fakeother00', nickname: 'Fake', status: 'pending' }]),
+    };
+    // The POST presents its own content-length and content-type; the list request must not.
+    const response = await h.approve(FLOOR, 'jr_fakedone000', '?fake=1', (post) => ({
+      ...post,
+      header: (name) =>
+        name === 'content-length'
+          ? post.body.contentLength
+          : name === 'content-type'
+            ? 'application/json'
+            : post.header(name),
+    }));
+    expect(response.status).toBe(200);
+    expect(h.calls).toEqual([listCall, approveCall('jr_fakedone000')]);
+
+    expect(h.listRequests).toHaveLength(1);
+    const { request, body } = h.listRequests[0]!;
+    expect(request.method).toBe('GET');
+    expect(request.url.pathname).toBe('/api/v1/join-requests');
+    expect(request.url.search).toBe('');
+    expect(request.header('authorization')).toBe('Bearer owner-token');
+    expect(request.header('content-length')).toBeUndefined();
+    expect(request.header('content-type')).toBeUndefined();
+    expect(request.body.contentLength).toBeUndefined();
+    expect(request.body.contentType).toBeUndefined();
+    expect(body).toBe(0);
+    expect(request.clientIp).toBe('192.0.2.1');
+    expect(request.now).toBe(NOW);
+    expect(request.origin).toBe(`https://managed.example.test/clubs/${FLOOR}`);
+  });
+
+  it('refuses unless the answer is a 200 list of ids without this one', async () => {
+    const h = atLimit();
+    const answers: ApiResponse[] = [
+      { status: 200, headers: {}, body: JSON.stringify([{ id: 'jr_fakedone000' }]) },
+      {
+        status: 200,
+        headers: {},
+        body: JSON.stringify([{ id: 'jr_fakeother00' }, { id: 'jr_fakedone000' }]),
+      },
+      { status: 401, headers: {}, body: '[]' },
+      { status: 403, headers: {}, body: '[]' },
+      { status: 429, headers: {}, body: '[]' },
+      { status: 500, headers: {}, body: '[]' },
+      { status: 204, headers: {}, body: null },
+      { status: 200, headers: {}, body: null },
+      { status: 200, headers: {}, body: 'not json' },
+      { status: 200, headers: {}, body: '{}' },
+      { status: 200, headers: {}, body: '[null]' },
+      { status: 200, headers: {}, body: '[["jr_fakeother00"]]' },
+      { status: 200, headers: {}, body: '[{"id":1}]' },
+      { status: 200, headers: {}, body: '[{"nickname":"jr_fakeother00"}]' },
+      { status: 200, headers: {}, body: '["jr_fakeother00"]' },
+    ];
+    for (const answer of answers) {
+      h.pending.reply = answer;
+      const response = await h.approve(FLOOR, 'jr_fakedone000');
+      expect(response.status, answer.body ?? String(answer.status)).toBe(403);
+      expect(code(response)).toBe('subscription_inactive');
+    }
+    expect(h.calls).toEqual(answers.map(() => listCall));
+  });
+
+  it('lets a thrown transport error propagate as a 500, forwarding nothing', async () => {
+    const h = atLimit();
+    h.pending.reply = new Error('fake tenant unreachable');
+    const response = await h.approve(FLOOR, 'jr_fakedone000');
+    expect(response.status).toBe(500);
+    expect(code(response)).toBe('internal_error');
+    expect(h.calls).toEqual([listCall]);
+  });
+
+  it('refuses a segment that is not an id as the club writes it, without asking', async () => {
+    const h = atLimit();
+    for (const segment of [
+      'jr%5Ffakedone00',
+      'jr_fake.done00',
+      'jr_fake%2edone0',
+      `jr_${'a'.repeat(62)}`,
+      'jr_fake~done00',
+    ]) {
+      const response = await h.approve(FLOOR, segment);
+      expect(response.status, segment).toBe(403);
+      expect(code(response)).toBe('subscription_inactive');
+    }
+    expect(h.calls).toEqual([]);
+  });
+
+  it('never asks for a join, nor below the limit', async () => {
+    const h = atLimit();
+    expect(code(await h.join(FLOOR))).toBe('subscription_inactive');
+    expect(h.calls).toEqual([]);
+
+    const below = harness(EXPIRED);
+    below.reserve(FLOOR, true, 4);
+    below.pending.reply = new Error('must not be asked');
+    expect((await below.approve(FLOOR, 'jr_fakedone000')).status).toBe(200);
+    expect(below.calls).toEqual([approveCall('jr_fakedone000')]);
   });
 });

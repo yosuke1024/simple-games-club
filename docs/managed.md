@@ -203,7 +203,10 @@ floor club has no more members than Trial's per-club limit, it keeps challenges,
 submissions, album creation and its directory listing; below that limit it also accepts
 joins, invite issuance and approvals. Joins and approvals are judged by the club's own
 member count, read just before the club is asked; the other checks use the directory's
-cached count. A holder with no club may create one, and a retry with its `clientId`
+cached count. At the limit, an approval of a request that is not in the club's pending list
+(already approved, rejected, or unknown) is passed through and gets the club's own answer: a
+retried approval gets the same answer as the first time, and any other gets the club's
+refusal. A holder with no club may create one, and a retry with its `clientId`
 resumes it; only the floor club may finish provisioning. Every other club of the
 holder, and the floor club above the limit, is blocked as described above; removing
 members down to the limit restores the floor club's records and listing. A Trial has
