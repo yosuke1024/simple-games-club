@@ -12,6 +12,41 @@
 > with the deployed version before enabling managed hosting or relying on the
 > former free-plan traffic estimate.
 
+> **2026-12-04 amendment — the hosting plan:** the product owner reports that the
+> Cloudflare account holding this deployment is on the Workers Paid plan. Nobody read
+> the dashboard for this note, and when the plan changed is not recorded. This document
+> was written for a free-plan deployment, which club.pixapps.ai was when it was measured
+> on 2026-10-02 (§7). Read the sections below with that in mind:
+>
+> - **What no longer describes club.pixapps.ai:** the two Free columns of §2, all of §4,
+>   the places in §3 and §5 that reckon against the free plan's daily quotas, and "the
+>   free plan's ceiling is a stop, not a bill" in §8. On the paid plan those daily quotas
+>   do not apply: use past the included monthly amounts is billed instead of refused
+>   (§2's "Workers Paid" column, as read on 2026-10-01; its Workers Logs row has since
+>   changed), unless a spending limit is set on the account. Cloudflare has one for
+>   Workers and one for Durable Objects, and reaching it blocks that product's operations
+>   for the whole account until the next billing period or until the limit is changed
+>   (its spend-management page, read 2026-12-05). Whether a spending limit or an alert
+>   (Cloudflare's per-product email alert, or its budget alert) is set is not recorded
+>   here.
+> - **What §5 asked for, and what the repository shows:** §5 asked for an edge limit
+>   "before ever moving off the free plan". This repository configures none (neither
+>   `wrangler.toml` nor `wrangler.staging.toml` has a Rate Limiting binding), and it
+>   cannot show whether the zone has a rule. The limits that exist are the ones counted
+>   inside the object (§5, `src/limits.ts`); a request they refuse has already been
+>   counted as one Worker request and one object request (§3). Whether to add an edge
+>   limit, an alert or a spending limit, where none is in place, is an open decision of
+>   the product owner's.
+> - **What still stands:** the architecture (§1); the rows, CPU times and round trips
+>   measured in §3 and §7, which measure the code and not the plan, and keep their
+>   dates; and the Free columns and §4's arithmetic for a deployment of this server on
+>   a free plan, except the Workers Logs row (§2), which Cloudflare has since replaced.
+> - **The product rule this document cites has moved:** simple-games
+>   `docs/PRODUCT_PRINCIPLES.md`「費用の上限」is now「Club House のサーバー」, and the
+>   condition §4 quotes (from that document's「維持費の原則」, where it read
+>   「無料枠を超えたら機能を削るかデプロイを畳む」) was withdrawn on 2026-12-04
+>   (simple-games `docs/architecture/club.md` §14 判断 58).
+
 Spike for the plan's PR B (simple-games `docs/plans/2026-09-30-public-club-house.md`,
 issue simple-games-club#1). The question it answers is the one that decides whether a
 Public Club House exists at all: **can one deployment of this server run on Cloudflare's
@@ -20,8 +55,9 @@ answered here by tests. The cost part is answered here only as far as a local ru
 can: every number below is either quoted from Cloudflare's documentation with its date,
 or measured — in workerd on a laptop (§3), and since 2026-10-02 against the real
 deployment at `club.pixapps.ai` (§7). **No amount of money is written in this document** —
-simple-games `docs/PRODUCT_PRINCIPLES.md`「費用の上限」forbids writing a figure before it is
-measured, and the dashboard's figures go into §7 as they are read.
+simple-games `docs/PRODUCT_PRINCIPLES.md`「費用の上限」forbade writing a figure before it was
+measured (that section's wording until 2026-12-04, when it became「Club House のサーバー」),
+and the dashboard's figures go into §7 as they are read.
 
 ## 1. What runs where
 
@@ -70,6 +106,17 @@ rateLimit}.ts`, `src/validate.ts`, `src/limits.ts`, `src/contracts/games.ts`,
 
 Read on 2026-10-01 from developers.cloudflare.com. Quote marks are the documentation's
 words; what happens past a limit is quoted too, because that is the cost ceiling.
+
+_2026-12-04: club.pixapps.ai is reported to be on the paid plan (the amendment at the top),
+so the column that applies to it is "Workers Paid"; the two Free columns are what a
+free-plan deployment gets._
+
+_2026-12-05: the Worker, Durable Object and SQLite rows were compared with Cloudflare's
+pricing and limits pages and read the same. The Workers Logs row does not: from 2026-12-01
+Workers Logs follows Cloudflare Observability pricing, which meters the data ingested and
+stored and not the number of events (developers.cloudflare.com/observability/pricing/). The
+row is left as the record of 2026-10-01. The static assets and egress rows, and the facts
+listed under the table, were not checked again._
 
 | Resource                | Workers Free                                 | Past the limit (Free)                                                       | Workers Paid (US$5/month)                                               | Source                                            |
 | ----------------------- | -------------------------------------------- | --------------------------------------------------------------------------- | ----------------------------------------------------------------------- | ------------------------------------------------- |
@@ -394,6 +441,11 @@ contracts is a schema change", above), so this is schema 8:
 
 ## 4. Where the free plan's ceilings fall (arithmetic, not a forecast)
 
+_2026-12-04: this section is the arithmetic of a free-plan deployment. club.pixapps.ai is
+reported to be on the paid plan (the amendment at the top), where these daily ceilings do
+not apply. Its Logs line rests on the Workers Logs row of §2, which Cloudflare has since
+replaced._
+
 These are counts, derived from §2 and §3. They say how much use fits in a day, not what
 anything costs — on the free plan, nothing does.
 
@@ -420,6 +472,13 @@ next day and no charge arises — which is, mechanically, the behaviour
 bill. Moving to the paid plan would invert that trade (no outage, list prices per million
 above), and is a product-owner decision this document does not pre-empt.
 
+**2026-12-04.** The product owner reports that the account is on the paid plan. For
+club.pixapps.ai the trade is therefore the inverted one, unless a spending limit is set on
+the account (not recorded here): a quota no longer stops the deployment, and use past the
+included amounts is billed. The condition quoted above was withdrawn from the product
+documents the same day (simple-games `docs/architecture/club.md` §14 判断 58; the current
+text is `docs/PRODUCT_PRINCIPLES.md`「Club House のサーバー」).
+
 ## 5. Abuse: how far can it balloon, and what holds it
 
 What a stranger can do without a token, and what it costs in units:
@@ -435,6 +494,14 @@ What a stranger can do without a token, and what it costs in units:
   more. On the paid plan it would be per-request cost — a reason to add an edge limit
   (the Rate Limiting binding, or a zone rate-limiting rule) **before** ever moving off
   the free plan, not a reason to add it now.
+  **2026-12-04:** the account is reported to be on the paid plan, and the repository does
+  not contain that limit: `wrangler.toml` and `wrangler.staging.toml` have no Rate Limiting
+  binding, and whether the zone has a rule is not recorded. For club.pixapps.ai a flood is
+  now requests billed past the included amount rather than an outage, unless a spending
+  limit is set on the account (not recorded here); reaching the Workers or the Durable
+  Objects limit blocks that product's operations for the whole account. Whether to add the
+  edge limit, an alert or a spending limit, where none is in place, is open (simple-games
+  `docs/plans/2026-12-03-managed-club-pass.md` §8, judgement 18).
 - **Members** are limited to 60 requests a minute each, 16 KB a body, 1 KB of `params`
   and of `facts`, and a club to 100 members (owners included). For a Public deployment
   the member cap is the lever that bounds everything else; what it should be is a
@@ -508,7 +575,8 @@ scripts/measure-rows.mjs` runs the same requests as §3 (claim → invite → jo
 
 Deployed 2026-10-02 to the account that holds pixapps.ai, on the Workers Free plan, at
 `https://club.pixapps.ai`. Secrets set: `CLUB_SETUP_KEY` (twice — see below); no
-`CLUB_SECRET`, so the object generated its own.
+`CLUB_SECRET`, so the object generated its own. (The free plan was the plan on that day;
+the 2026-12-04 amendment at the top has what is reported since.)
 
 ### The round trip (2026-10-02, `scripts/measure-rows.mjs` against the deployment)
 
@@ -567,6 +635,8 @@ Worker's wall time is mostly waiting for the object.
 
 To be read the following day (metrics lag) and written here with the date.
 
+_2026-12-04: no figure was ever written here; the row below is as it was left._
+
 | Date       | Requests sent                                                | Worker requests (dashboard) | Object requests | Duration (GB-s) | Rows read | Rows written | Stored  | Billed  |
 | ---------- | ------------------------------------------------------------ | --------------------------- | --------------- | --------------- | --------- | ------------ | ------- | ------- |
 | 2026-10-02 | ≈ 140 (114 in the run, the rest probes and two aborted runs) | pending                     | pending         | pending         | pending   | pending      | pending | pending |
@@ -583,7 +653,10 @@ Settled by the code and its tests:
   thing to change if it ever is not.
 - **Limits are enforced from the first request** with the same code and numbers as
   Node (`src/limits.ts`), inside the object.
-- **The free plan's ceiling is a stop, not a bill** (§4).
+- **The free plan's ceiling is a stop, not a bill** (§4). That is settled for a free-plan
+  deployment; club.pixapps.ai was reported on 2026-12-04 to be on the paid plan, where the
+  free plan's daily quotas do not stop it and a spending limit would, if one is set (the
+  amendment at the top).
 
 Open, for PR C and for club.md §14 once §7 has numbers:
 
