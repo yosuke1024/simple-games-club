@@ -256,6 +256,14 @@ describe('managed hosting', () => {
       token: club.token,
       body: { visibility: 'public' },
     });
+    // Six members: over the free floor an expired Basic keeps (managed-floor.test.ts).
+    for (let i = 0; i < 5; i++) {
+      const joined = await server.api(`${club.path}/join`, {
+        body: { nickname: `Member${i}` },
+        headers: { 'X-Forwarded-For': `203.0.113.${i + 1}` },
+      });
+      expect(joined.status).toBe(201);
+    }
     const sent = await server.api(`${club.path}/rankings/results`, {
       token: club.token,
       body: ranking,

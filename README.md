@@ -132,7 +132,9 @@ characters), shared only with the approved remote-signaling service. It authenti
 bounded active-membership lookup, not members or owners. Without it, service lookups fail
 closed. `GET /api/v1/online-membership` uses the existing member token; the corresponding
 `POST /api/v1/online-membership/status` uses the service secret and accepts 1–50 explicit
-member IDs. Both work at standalone and managed Trial Club endpoints. Neither changes
+member IDs. Both work at standalone and managed Club endpoints. For a managed club whose
+expired Basic contract no longer covers it, the status answer adds `"stopped": true`
+inside `club`; it never omits members because of expiry. Neither changes
 record-sharing consent, grants ad exemptions, or stores the online match ledger here.
 
 The same names on both deployments — environment variables for the Node

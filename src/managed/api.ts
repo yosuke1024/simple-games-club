@@ -22,6 +22,7 @@ import {
 import { RateLimiter } from '../http/rateLimit.js';
 import { DEFAULT_LIMITS } from '../limits.js';
 import * as v from '../validate.js';
+import { active, FLOOR_CLUBS, FLOOR_MEMBERS, floorClubId, lapsed, markStopped } from './floor.js';
 import {
   AD_REMOVAL_MEMBERS,
   MANAGED_CLUB_PATH,
@@ -63,8 +64,6 @@ export const managedConfigFrom = (
   return { secret, adminKey, corsOrigins };
 };
 
-const active = (owner: Pick<ManagedOwner, 'validUntil'>, now: Date): boolean =>
-  owner.validUntil === null || owner.validUntil > now.toISOString();
 const ownerShape = (owner: ManagedOwner, now: Date) => ({
   id: owner.id,
   plan: owner.plan,
@@ -86,10 +85,8 @@ const clubShape = (club: ManagedClub, origin: string) => ({
 
 const futurePlan = (): ApiError =>
   new ApiError(409, 'plan_unavailable', 'only Trial and Basic are available');
-const requireActive = (owner: ManagedOwner, now: Date): void => {
-  if (!active(owner, now))
-    throw new ApiError(403, 'subscription_inactive', 'the hosting entitlement has expired');
-};
+const inactive = (): ApiError =>
+  new ApiError(403, 'subscription_inactive', 'the hosting entitlement has expired');
 
 function validUntil(plan: ManagedPlanId, value: unknown): string | null {
   if (value === null && plan === 'trial') return null;
@@ -103,17 +100,19 @@ function validUntil(plan: ManagedPlanId, value: unknown): string | null {
 }
 
 /** Expiry stops new hosting usage, while keeping record access and deletion available. */
-function requiresEntitlement(method: string, path: string): boolean {
-  if (method !== 'POST') return false;
-  return (
-    path === '/api/v1/join' ||
-    path === '/api/v1/invite' ||
+function entitledUse(method: string, path: string): 'admission' | 'invite' | 'record' | null {
+  if (method !== 'POST') return null;
+  if (path === '/api/v1/join' || /^\/api\/v1\/join-requests\/[^/]+\/approve$/.test(path))
+    return 'admission';
+  if (path === '/api/v1/invite') return 'invite';
+  if (
     path === '/api/v1/challenges' ||
     path === '/api/v1/rankings/results' ||
     path === '/api/v1/albums' ||
-    /^\/api\/v1\/challenges\/[^/]+\/results$/.test(path) ||
-    /^\/api\/v1\/join-requests\/[^/]+\/approve$/.test(path)
-  );
+    /^\/api\/v1\/challenges\/[^/]+\/results$/.test(path)
+  )
+    return 'record';
+  return null;
 }
 
 /** Only membership and owner settings affect discovery; game submissions never fan out. */
@@ -234,6 +233,22 @@ export function createManagedApi(options: {
         }
         if (!ownerLimiter.allow('operator', request.now.getTime())) throw rateLimited();
       };
+      // After a Basic contract ends, its holder may still make the one club Trial allows
+      // and finish provisioning it; a retry with that club's clientId resumes it.
+      const requireCanCreate = (owner: ManagedOwner, retry: ManagedClub | null): void => {
+        if (active(owner, request.now)) return;
+        const clubs = store.clubs(owner.id);
+        if (
+          !lapsed(owner, request.now) ||
+          (retry === null ? clubs.length >= FLOOR_CLUBS : floorClubId(clubs) !== retry.id)
+        )
+          throw inactive();
+      };
+      const requireFloor = (owner: ManagedOwner, clubId: string): void => {
+        if (active(owner, request.now)) return;
+        if (!lapsed(owner, request.now) || floorClubId(store.clubs(owner.id)) !== clubId)
+          throw inactive();
+      };
 
       try {
         if (request.method === 'OPTIONS') return { status: 204, headers, body: null };
@@ -251,7 +266,22 @@ export function createManagedApi(options: {
           const apiPath = '/' + tenantPath[2]!.split('/').filter(Boolean).join('/');
           if (apiPath === '/api/v1/claim')
             throw forbidden('managed clubs are created by their contract holder');
-          if (requiresEntitlement(method, apiPath)) requireActive(holder, request.now);
+          const use = entitledUse(method, apiPath);
+          const floor = lapsed(holder, request.now) ? floorClubId(store.clubs(holder.id)) : null;
+          // Invites, records and the mark judge the directory's cached count; admissions
+          // re-read the club's own count inside its mutation lock, just before the tenant.
+          if (use !== null && !active(holder, request.now)) {
+            const within =
+              floor === club.id &&
+              (use === 'admission' ||
+                (use === 'invite'
+                  ? club.memberCount < FLOOR_MEMBERS
+                  : club.memberCount <= FLOOR_MEMBERS));
+            if (!within) throw inactive();
+          }
+          const admitAtFloor = use === 'admission' && floor === club.id;
+          const stopped =
+            floor !== null && !(floor === club.id && club.memberCount <= FLOOR_MEMBERS);
           const sync = changesDirectory(method, apiPath);
           const changesVisibility = method === 'PATCH' && apiPath === '/api/v1/settings';
           // A change waits behind the club's other changes. Read the client's body first,
@@ -281,6 +311,8 @@ export function createManagedApi(options: {
             maxMembers: planOf(holder.plan).maxMembersPerClub,
           };
           const forward = async (): Promise<ApiResponse> => {
+            if (admitAtFloor && (await transport.describe(club.id)).memberCount >= FLOOR_MEMBERS)
+              throw inactive();
             let hidden = false;
             // Validate before hiding: an unauthenticated PATCH cannot remove a listing.
             // Hide before the remote mutation, so a lost acknowledgement cannot leave a
@@ -325,6 +357,18 @@ export function createManagedApi(options: {
             for (const source of [response.headers, headers]) {
               for (const [name, value] of Object.entries(source))
                 merged[name.toLowerCase()] = value;
+            }
+            // remote-signaling refuses new matches of a stopped club from this mark, and
+            // still needs its members: the answer is never withheld because of expiry.
+            if (
+              stopped &&
+              method === 'POST' &&
+              apiPath === '/api/v1/online-membership/status' &&
+              response.status === 200 &&
+              response.body !== null
+            ) {
+              delete merged['content-length'];
+              return { ...response, headers: merged, body: markStopped(response.body) };
             }
             return { ...response, headers: merged };
           };
@@ -511,16 +555,17 @@ export function createManagedApi(options: {
         }
         if (method === 'POST' && path === `${MANAGED_PREFIX}/clubs`) {
           let owner = ownerAuth();
-          requireActive(owner, request.now);
+          if (!active(owner, request.now) && !lapsed(owner, request.now)) throw inactive();
           const input = await body();
           owner = ownerAfterAwait(owner.id);
-          requireActive(owner, request.now);
+          if (!active(owner, request.now) && !lapsed(owner, request.now)) throw inactive();
           const name = v.clubName(input.name);
           const nickname = v.nickname(input.nickname);
           if (typeof input.clientId !== 'string' || !/^[A-Za-z0-9_-]{8,64}$/.test(input.clientId)) {
             throw invalidRequest('clientId must be an 8..64 character idempotency key');
           }
           let club = store.clubByClientId(owner.id, input.clientId);
+          requireCanCreate(owner, club);
           const existing = club !== null;
           if (club === null) {
             if (store.clubs(owner.id).length >= planOf(owner.plan).maxClubs) {
@@ -544,7 +589,7 @@ export function createManagedApi(options: {
           const reserved = club;
           return await withClubMutation(reserved.id, async () => {
             owner = ownerAfterAwait(owner.id);
-            requireActive(owner, request.now);
+            requireFloor(owner, reserved.id);
             const memberToken = managedMemberToken(
               config.secret,
               owner.id,
@@ -558,10 +603,10 @@ export function createManagedApi(options: {
               maxMembers: planOf(owner.plan).maxMembersPerClub,
             });
             owner = ownerAfterAwait(owner.id);
-            requireActive(owner, request.now);
+            requireFloor(owner, reserved.id);
             const metadata = await transport.describe(reserved.id);
             owner = ownerAfterAwait(owner.id);
-            requireActive(owner, request.now);
+            requireFloor(owner, reserved.id);
             store.syncClub(reserved.id, metadata);
             return json(existing ? 200 : 201, {
               ...session,
@@ -579,7 +624,7 @@ export function createManagedApi(options: {
           return await withClubMutation(club.id, async () => {
             owner = ownerAfterAwait(owner.id);
             const current = store.club(club.id)!;
-            if (current.status !== 'ready') requireActive(owner, request.now);
+            if (current.status !== 'ready') requireFloor(owner, club.id);
             const credential = {
               memberToken: managedMemberToken(
                 config.secret,
@@ -603,10 +648,10 @@ export function createManagedApi(options: {
                   });
             owner = ownerAfterAwait(owner.id);
             if (current.status !== 'ready') {
-              requireActive(owner, request.now);
+              requireFloor(owner, club.id);
               const metadata = await transport.describe(club.id);
               owner = ownerAfterAwait(owner.id);
-              requireActive(owner, request.now);
+              requireFloor(owner, club.id);
               store.syncClub(club.id, metadata);
             }
             return json(200, { ...session, endpoint: `${origin}/clubs/${club.id}` });
