@@ -206,7 +206,13 @@ member count, read just before the club is asked; the other checks use the direc
 cached count. At the limit, an approval of a request that is not in the club's pending list
 (already approved, rejected, or unknown) is passed through and gets the club's own answer: a
 retried approval gets the same answer as the first time, and any other gets the club's
-refusal. A holder with no club may create one, and a retry with its `clientId`
+refusal. The directory itself applies the club's per-address join limit to joins at the
+floor club before it asks the club, so the eleventh attempt in a minute from one address is
+answered 429 by the directory. An approval at the floor club is checked against the club's
+owners before anything else, so what is said above about approvals applies only to an
+owner's; anyone else, or a request with no valid token, is answered 403
+`subscription_inactive` by the directory and the club is not asked. A
+holder with no club may create one, and a retry with its `clientId`
 resumes it; only the floor club may finish provisioning. Every other club of the
 holder, and the floor club above the limit, is blocked as described above; removing
 members down to the limit restores the floor club's records and listing. A Trial has

@@ -143,6 +143,11 @@ export function createManagedApi(options: {
   const ownerLimiter = new RateLimiter(60, 60_000);
   const publicLimiter = new RateLimiter(60, 60_000);
   const trialLimiter = new RateLimiter(10, 60_000);
+  // A floor join asks the club before it is forwarded, and the club's own join limit sits
+  // behind that forward. This applies the same number in front of the question, per club
+  // and client address (the club's own join limit is per club, so one club's count must
+  // not block another's).
+  const floorJoinLimiter = new RateLimiter(DEFAULT_LIMITS.ipPerMinute, 60_000);
   const clubMutations = new Map<string, Promise<void>>();
 
   // The directory and a tenant are different databases. Keep each metadata mutation and
@@ -288,7 +293,32 @@ export function createManagedApi(options: {
                   : club.memberCount <= FLOOR_MEMBERS));
             if (!within) throw inactive();
           }
+          const credential = {
+            memberToken: managedMemberToken(
+              config.secret,
+              holder.id,
+              club.id,
+              holder.credentialVersion,
+            ),
+            version: holder.credentialVersion,
+            maxMembers: planOf(holder.plan).maxMembersPerClub,
+          };
           const admitAtFloor = use === 'admission' && floor === club.id;
+          // Before the body, the lock and any other tenant call: an unauthenticated join must
+          // not buy a tenant read per attempt, and only an owner's approval is asked about.
+          // The club counts an owner's requests by member; anyone else costs one token
+          // lookup and is refused here, never forwarded (they could become an owner before
+          // the forward, and would then pass the floor unchecked).
+          if (admitAtFloor) {
+            if (apiPath === '/api/v1/join') {
+              if (!floorJoinLimiter.allow(`${club.id} ${request.clientIp}`, request.now.getTime()))
+                throw rateLimited();
+            } else {
+              const token = bearerToken(request.header('authorization'));
+              if (token === null || !(await transport.authorizeOwner(club.id, token, credential)))
+                throw inactive();
+            }
+          }
           const stopped =
             floor !== null && !(floor === club.id && club.memberCount <= FLOOR_MEMBERS);
           const sync = changesDirectory(method, apiPath);
@@ -309,16 +339,6 @@ export function createManagedApi(options: {
               },
             };
           }
-          const credential = {
-            memberToken: managedMemberToken(
-              config.secret,
-              holder.id,
-              club.id,
-              holder.credentialVersion,
-            ),
-            version: holder.credentialVersion,
-            maxMembers: planOf(holder.plan).maxMembersPerClub,
-          };
           // At the limit an approval may be the retry of one whose answer was lost: the
           // tenant answers a decided request again without making a member. Its own pending
           // list, asked with the caller's credentials, says which; inside this lock no id can

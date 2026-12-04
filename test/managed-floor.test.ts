@@ -504,6 +504,61 @@ describe("a retried approval at the floor's member limit", { timeout: 30_000 }, 
   });
 });
 
+describe("the floor's join limit and owner check", { timeout: 30_000 }, () => {
+  it("answers a non-owner's approval below the limit 403 and leaves it pending", async () => {
+    const owner = await grant('billing_owner_1');
+    const a = await create(owner, 'owner-check-club');
+    await grow(a, 3);
+    await settings(a, { visibility: 'public', approvalRequired: true });
+    await setUntil(owner, EXPIRED);
+    const pending = await join(a);
+    expect(pending.status).toBe(202);
+    const id = pending.json.request.id as string;
+    const approve = (token: string) =>
+      server.api(`${a.path}/join-requests/${id}/approve`, { token, body: {} });
+    const pendingIds = async (): Promise<string[]> =>
+      (await server.api(`${a.path}/join-requests`, { token: a.token })).json.map(
+        (request: { id: string }) => request.id,
+      );
+    const memberCount = async (): Promise<number> =>
+      (await server.api(`${ROOT}/owner`, { token: owner.token })).json.clubs.find(
+        (club: { id: string }) => club.id === a.id,
+      ).memberCount;
+
+    const member = await approve(a.members[1]!.token);
+    refused(member);
+    expect(member.text).not.toContain(id);
+    refused(await approve('fake-unknown-token'));
+    expect(await pendingIds()).toEqual([id]);
+    expect(await memberCount()).toBe(3);
+
+    const approved = await approve(a.token);
+    expect(approved.status).toBe(200);
+    expect(approved.json.status).toBe('approved');
+    expect(await memberCount()).toBe(4);
+  });
+
+  it('answers the eleventh join from one address 429 before asking the club', async () => {
+    const owner = await grant('billing_limit_1');
+    const a = await create(owner, 'limit-club-a');
+    await grow(a, 5);
+    await setUntil(owner, EXPIRED);
+    const attempt = () =>
+      server.api(`${a.path}/join`, {
+        body: { nickname: 'Fake' },
+        headers: { 'X-Forwarded-For': '198.51.100.77' },
+      });
+    for (let count = 0; count < 10; count += 1) refused(await attempt());
+    const limited = await attempt();
+    expect(limited.status).toBe(429);
+    expect(limited.json.error.code).toBe('rate_limited');
+    const portfolio = await server.api(`${ROOT}/owner`, { token: owner.token });
+    expect(portfolio.json.clubs.find((club: { id: string }) => club.id === a.id).memberCount).toBe(
+      5,
+    );
+  });
+});
+
 describe('the stopped mark on the membership answer', { timeout: 30_000 }, () => {
   it('adds club.stopped to a stopped club and keeps answering with its members', async () => {
     const owner = await grant('billing_mark_1');

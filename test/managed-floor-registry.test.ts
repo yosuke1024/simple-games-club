@@ -77,10 +77,19 @@ function harness(validUntil: string) {
     reply: { status: 200, headers: {}, body: '[]' },
   };
   const listRequests: Array<{ request: ApiRequest; body: number }> = [];
-  const reserve = (id: string, ready: boolean, memberCount = 1): ManagedClub => {
+  // Every describe() the registry made, by club id: a tenant read like any other call.
+  const describes: string[] = [];
+  // Every authorizeOwner() the registry made: club id and token.
+  const owners: string[] = [];
+  const reserve = (
+    id: string,
+    ready: boolean,
+    memberCount = 1,
+    ownerId = OWNER_ID,
+  ): ManagedClub => {
     const club: ManagedClub = {
       id,
-      ownerId: OWNER_ID,
+      ownerId,
       clientId: `client-${id}`,
       name: 'Club',
       nickname: 'Owner',
@@ -118,12 +127,19 @@ function harness(validUntil: string) {
     rekeyOwner: async () => {
       throw new Error('unused');
     },
-    authorizeOwner: async () => false,
-    describe: async (id) => ({
-      name: 'Club',
-      memberCount: store.club(id)!.memberCount,
-      settings: { visibility: 'public', approvalRequired: false, allowedGameIds: null },
-    }),
+    // The harness's owner token is an owner of every club; any other token is not.
+    authorizeOwner: async (id, token) => {
+      owners.push(`${id} ${token}`);
+      return token === 'owner-token';
+    },
+    describe: async (id) => {
+      describes.push(id);
+      return {
+        name: 'Club',
+        memberCount: store.club(id)!.memberCount,
+        settings: { visibility: 'public', approvalRequired: false, allowedGameIds: null },
+      };
+    },
     request: async (id, request): Promise<ApiResponse> => {
       calls.push(`${request.method} ${id} ${request.url.pathname}`);
       if (request.url.pathname === '/api/v1/join-requests') {
@@ -156,6 +172,8 @@ function harness(validUntil: string) {
     calls,
     pending,
     listRequests,
+    describes,
+    owners,
     reserve,
     approve: (
       id: string,
@@ -168,8 +186,8 @@ function harness(validUntil: string) {
           apiRequest('POST', `/clubs/${id}/api/v1/join-requests/${segment}/approve${query}`, {}),
         ),
       ),
-    join: (id: string) =>
-      api.handle(apiRequest('POST', `/clubs/${id}/api/v1/join`, { nickname: 'Fake' })),
+    join: (id: string, shape: (request: ApiRequest) => ApiRequest = (request) => request) =>
+      api.handle(shape(apiRequest('POST', `/clubs/${id}/api/v1/join`, { nickname: 'Fake' }))),
     status: (id: string) =>
       api.handle(
         apiRequest('POST', `/clubs/${id}/api/v1/online-membership/status`, {
@@ -376,5 +394,165 @@ describe('an approval at the floor club member limit', () => {
     below.pending.reply = new Error('must not be asked');
     expect((await below.approve(FLOOR, 'jr_fakedone000')).status).toBe(200);
     expect(below.calls).toEqual([approveCall('jr_fakedone000')]);
+  });
+});
+
+describe("the floor's join limit and owner check, before the club is asked", () => {
+  const FLOOR = 'c_floorfloor01';
+  const OTHER = 'c_floorother01';
+  const from =
+    (clientIp: string, at = NOW) =>
+    (request: ApiRequest): ApiRequest => ({ ...request, clientIp, now: at });
+  const bearer =
+    (authorization: string | undefined) =>
+    (request: ApiRequest): ApiRequest => ({
+      ...request,
+      header: (name) => (name === 'authorization' ? authorization : request.header(name)),
+    });
+  const tenantCalls = (h: ReturnType<typeof harness>) =>
+    h.calls.length + h.describes.length + h.owners.length;
+
+  it('answers the eleventh join from one address 429 without asking the club', async () => {
+    const h = harness(EXPIRED);
+    h.reserve(FLOOR, true, 5);
+    h.reserve(OTHER, true, 1);
+    for (let attempt = 1; attempt <= 10; attempt += 1) {
+      const refused = await h.join(FLOOR, from('198.51.100.1'));
+      expect(refused.status, `attempt ${attempt}`).toBe(403);
+      expect(code(refused)).toBe('subscription_inactive');
+      expect(h.describes).toHaveLength(attempt);
+    }
+    expect(h.calls).toEqual([]);
+    // A join is never checked against the club's owners.
+    expect(h.owners).toEqual([]);
+
+    const limited = await h.join(FLOOR, from('198.51.100.1'));
+    expect(limited.status).toBe(429);
+    expect(code(limited)).toBe('rate_limited');
+    expect(tenantCalls(h)).toBe(10);
+
+    // Another address in the same minute is not limited.
+    expect(code(await h.join(FLOOR, from('198.51.100.2')))).toBe('subscription_inactive');
+    expect(h.describes).toHaveLength(11);
+
+    // The holder's other club is refused by the outer gate, without a tenant call.
+    const other = await h.join(OTHER, from('198.51.100.1'));
+    expect(other.status).toBe(403);
+    expect(code(other)).toBe('subscription_inactive');
+    expect(tenantCalls(h)).toBe(11);
+
+    // After the window the first address is served again.
+    const later = new Date(NOW.getTime() + 60_001);
+    expect(code(await h.join(FLOOR, from('198.51.100.1', later)))).toBe('subscription_inactive');
+    expect(h.describes).toHaveLength(12);
+  });
+
+  it("counts joins per club: one floor club's count does not limit another's", async () => {
+    const h = harness(EXPIRED);
+    h.store.addOwner({
+      id: 'o_floor0000002',
+      reference: 'fixture-2',
+      plan: 'basic',
+      tokenHash: hashToken(SECRET, 'second-owner-token'),
+      createdAt: NOW.toISOString(),
+      validUntil: EXPIRED,
+      credentialVersion: 1,
+    });
+    h.reserve(FLOOR, true, 5);
+    h.reserve('c_floorsecond1', true, 5, 'o_floor0000002');
+    for (let attempt = 0; attempt < 10; attempt += 1) await h.join(FLOOR, from('198.51.100.1'));
+    expect((await h.join(FLOOR, from('198.51.100.1'))).status).toBe(429);
+    const second = await h.join('c_floorsecond1', from('198.51.100.1'));
+    expect(second.status).toBe(403);
+    expect(code(second)).toBe('subscription_inactive');
+    expect(h.describes.at(-1)).toBe('c_floorsecond1');
+  });
+
+  it("does not count the floor club's other requests", async () => {
+    const h = harness(EXPIRED);
+    h.reserve(FLOOR, true, 4);
+    for (let attempt = 1; attempt <= 70; attempt += 1) {
+      expect((await h.record(FLOOR)).status, `record ${attempt}`).toBe(200);
+    }
+    expect((await h.join(FLOOR)).status).toBe(200);
+    expect((await h.approve(FLOOR, 'jr_fakedone000')).status).toBe(200);
+  });
+
+  it("leaves a valid Basic contract's joins to the club", async () => {
+    const h = harness(VALID);
+    h.reserve(FLOOR, true, 5);
+    for (let attempt = 1; attempt <= 11; attempt += 1) {
+      expect((await h.join(FLOOR, from('198.51.100.1'))).status, `join ${attempt}`).toBe(200);
+    }
+    expect(h.calls).toEqual(Array.from({ length: 11 }, () => `POST ${FLOOR} /api/v1/join`));
+  });
+
+  it('refuses an approval without a token, asking the club nothing', async () => {
+    for (const members of [4, 5]) {
+      const h = harness(EXPIRED);
+      h.reserve(FLOOR, true, members);
+      for (const authorization of [undefined, 'Basic owner-token', 'Bearer ']) {
+        const response = await h.approve(FLOOR, 'jr_fakedone000', '', bearer(authorization));
+        expect(response.status, `${members} ${authorization}`).toBe(403);
+        expect(code(response)).toBe('subscription_inactive');
+      }
+      expect(h.owners).toEqual([]);
+      expect(h.describes).toEqual([]);
+      expect(h.calls).toEqual([]);
+    }
+  });
+
+  it('refuses an approval by anyone but an owner after one owner check', async () => {
+    for (const members of [4, 5]) {
+      const h = harness(EXPIRED);
+      h.reserve(FLOOR, true, members);
+      const response = await h.approve(
+        FLOOR,
+        'jr_fakedone000',
+        '',
+        bearer('Bearer fake-member-token'),
+      );
+      expect(response.status, String(members)).toBe(403);
+      expect(code(response)).toBe('subscription_inactive');
+      expect(h.owners).toEqual([`${FLOOR} fake-member-token`]);
+      expect(h.describes).toEqual([]);
+      expect(h.calls).toEqual([]);
+    }
+  });
+
+  it("does not count an owner's approvals, nor let spent joins limit them", async () => {
+    const h = harness(EXPIRED);
+    h.reserve(FLOOR, true, 4);
+    for (let attempt = 1; attempt <= 61; attempt += 1) {
+      const response = await h.approve(FLOOR, 'jr_fakedone000', '', from('198.51.100.1'));
+      expect(response.status, `approval ${attempt}`).toBe(200);
+    }
+    expect(h.owners).toHaveLength(61);
+    expect(h.calls).toEqual(
+      Array.from(
+        { length: 61 },
+        () => `POST ${FLOOR} /api/v1/join-requests/jr_fakedone000/approve`,
+      ),
+    );
+
+    for (let attempt = 1; attempt <= 10; attempt += 1) {
+      expect((await h.join(FLOOR, from('198.51.100.1'))).status, `join ${attempt}`).toBe(200);
+    }
+    expect((await h.join(FLOOR, from('198.51.100.1'))).status).toBe(429);
+    const after = await h.approve(FLOOR, 'jr_fakedone000', '', from('198.51.100.1'));
+    expect(after.status).toBe(200);
+    expect(h.calls.at(-1)).toBe(`POST ${FLOOR} /api/v1/join-requests/jr_fakedone000/approve`);
+  });
+
+  it("leaves a valid Basic contract's approvals to the club, unchecked here", async () => {
+    const h = harness(VALID);
+    h.reserve(FLOOR, true, 5);
+    expect((await h.approve(FLOOR, 'jr_fakedone000')).status).toBe(200);
+    const anonymous = await h.approve(FLOOR, 'jr_fakedone000', '', bearer(undefined));
+    expect(anonymous.status).toBe(200);
+    expect(h.owners).toEqual([]);
+    expect(h.calls).toEqual(
+      Array.from({ length: 2 }, () => `POST ${FLOOR} /api/v1/join-requests/jr_fakedone000/approve`),
+    );
   });
 });
