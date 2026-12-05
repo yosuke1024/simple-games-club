@@ -19,11 +19,12 @@ Rules that follow from those documents and are not negotiable here:
   limit is a change to `club.md` first; the tests under `test/` mirror its JSON.
 - The server interprets `params` and `facts` in exactly one place
   (`src/contracts/games.ts`, for club records) and nowhere else.
-- Ordinary members need no accounts, passwords, e-mail or OAuth. Managed owners
-  have a self-service Trial or operator-provisioned Basic entitlement and an access key.
-  The 50-member owner ad-removal benefit counts current memberships while hosting is active;
-  it is not a permanent purchase or a count of unique people across clubs.
-  Tokens are hashed at rest, except the member invite token the owner must read back.
+- Ordinary members need no accounts, passwords, e-mail or OAuth. Managed owners have a
+  self-service Trial or operator-provisioned Basic entitlement, which a verified store
+  pass can also extend (not enabled yet), and an access key. The 50-member owner
+  ad-removal benefit counts current memberships while hosting is active; it is not a
+  permanent purchase or a count of unique people across clubs. Tokens are hashed at rest
+  and pass references sealed, except the member invite token the owner must read back.
 - No polling, push, websockets, background jobs or gameplay telemetry. Owner
   summaries derive only from the bounded records members already chose to share;
   they must not imply a complete play history.

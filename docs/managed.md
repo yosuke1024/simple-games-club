@@ -37,10 +37,12 @@ and provisioning memberships do not. These are club memberships, not deduplicate
 people. The client owner screen shows the current count and benefit status. This
 does not grant every member ad removal or create a permanent store purchase.
 
-**No Basic price, checkout or payment-provider integration is included.** Operators
-issue or upgrade to time-limited Basic entitlements through an authenticated API.
-The owner key cannot extend paid capacity or duration. This is a foundation for the agreed subscription model;
-charging, renewals and customer support must be connected before a paid launch.
+**No price, checkout or payment-provider integration is in this repository.**
+Operators issue or change time-limited Basic entitlements through an authenticated
+API. Where the 12-month pass is configured (see [12-month pass](#12-month-pass)), a
+store purchase that this service has verified through remote-signaling also extends
+a contract's Basic period; it does not renew, and there is no subscription. Without
+a verified purchase the owner key cannot extend paid capacity or duration.
 
 ## Configuration and isolation
 
@@ -118,13 +120,13 @@ never place credentials in URLs or logs. `reference` is an opaque billing/custom
 reference containing only letters, digits, `_` and `-` (1–128 characters), not an
 email address or other customer profile.
 
-| Method and path                       | Input                                           | Result                                          |
-| ------------------------------------- | ----------------------------------------------- | ----------------------------------------------- |
-| `POST /admin/owners`                  | `{reference, plan, validUntil}`; Trial or Basic | `{owner, ownerToken}`; the key is returned once |
-| `GET /admin/owners?reference=...`     | Opaque reference                                | `{owner}`; 404 if unknown; never returns a key  |
-| `GET /admin/owners/:id`               | Owner ID                                        | `{owner}`; never returns a key                  |
-| `PATCH /admin/owners/:id`             | `{plan?, validUntil}`                           | Renews, suspends or upgrades Trial to Basic     |
-| `POST /admin/owners/:id/rotate-token` | Empty object                                    | `{owner, ownerToken}` with a replacement key    |
+| Method and path                       | Input                                           | Result                                                                       |
+| ------------------------------------- | ----------------------------------------------- | ---------------------------------------------------------------------------- |
+| `POST /admin/owners`                  | `{reference, plan, validUntil}`; Trial or Basic | `{owner, ownerToken}`; the key is returned once                              |
+| `GET /admin/owners?reference=...`     | Opaque reference                                | `{owner}`; 404 if unknown; never returns a key                               |
+| `GET /admin/owners/:id`               | Owner ID                                        | `{owner}`; never returns a key                                               |
+| `PATCH /admin/owners/:id`             | `{plan?, validUntil, force?}`                   | Renews, suspends or upgrades Trial to Basic; see [`force`](#operator-routes) |
+| `POST /admin/owners/:id/rotate-token` | Empty object                                    | `{owner, ownerToken}` with a replacement key                                 |
 
 `owner` includes `id`, `plan`, `validUntil` and current `status`. Provisioning the
 same reference again returns `owner_exists` instead of creating another contract.
@@ -160,11 +162,18 @@ curl -sS -H "Authorization: Bearer $CLUB_MANAGED_ADMIN_KEY" https://club.pixapps
 ```
 
 The response is
-`{generatedAt, owners: {total, trial, basic, active, expired}, clubs: {total, ready, provisioning, public, private, atCapacity}, perClub}`.
+`{generatedAt, owners: {total, trial, basic, active, expired}, clubs: {total, ready, provisioning, public, private, atCapacity}, passes: {applied, revoked, refundedBeforeApplied, test}, perClub}`.
 Each `perClub` entry (oldest first) carries `id`, `name`, the holder's `plan` and
 `ownerActive`, `createdAt`, `memberCount`, `maxMembers`, `atCapacity`, `visibility`,
 `approvalRequired` and `status`. A club is at capacity when it is ready and
-`memberCount >= maxMembers`. References and key hashes are never included.
+`memberCount >= maxMembers`. References and key hashes are never included, nor
+pass references or order keys.
+
+The four `passes` counts are: production passes applied to a
+contract and not revoked; production passes revoked after they were applied;
+production purchases refunded before they were applied; and test purchases in any
+state. Rows are classified by whether they were ever applied, not by their contract,
+so the rows of a deleted contract keep counting.
 
 The endpoint is read-only and reads only the registry: it writes nothing and wakes
 no club. `memberCount` is therefore the registry's cached value, refreshed when the
@@ -194,7 +203,7 @@ invite issuance, approvals, challenges, result submissions and album creation wi
 Existing members can still read and remove their records; owners can still inspect
 clubs, adjust settings, reject requests and remove members or albums. The contract
 holder cannot be removed by a delegated owner. Renewing re-enables usage without
-creating a new club. The client retains a bounded outbox while the subscription is
+creating a new club. The client retains a bounded outbox while hosting is
 inactive rather than spending all retry attempts.
 
 An expired Basic contract keeps what Trial allows on one club, its floor club: the
@@ -236,8 +245,10 @@ boundary).
 
 Expiry does not erase club data. Whole-contract deletion, retention after
 cancellation and the customer-facing cancellation flow are not implemented in this
-preview and must be decided and implemented before paid launch. Existing member
-record deletion continues to work.
+preview and must be decided and implemented before paid launch; what happens to a
+deleted contract's passes is decided (see
+[Whole-contract deletion](#whole-contract-deletion)). Existing member record
+deletion continues to work.
 
 ### Owner benefit response
 
@@ -263,16 +274,298 @@ until hosting expiry when offline, never writes it into the IAP purchase record,
 and clears it on invalid credentials, key replacement/forgetting or local reset.
 No background owner polling is added. Existing bought ad removal remains independent.
 
+## 12-month pass
+
+The pass routes answer `enabled: false` or 404 `passes_disabled` until a deployment
+is configured for them; the settings are described when the feature is complete. No
+real store has answered this code: every test uses a stubbed remote-signaling.
+
+The contract is simple-games `managed-clubs.md`「パスの API」 and §9. Paths begin
+with `/api/v1/managed`. Errors have the usual `{error: {code, message}}` shape;
+`pass_bound_elsewhere` adds the boolean `appliedElsewhere` inside `error`. Every
+answer is `Cache-Control: no-store`. Request bodies must be `application/json` and at
+most 34,000 bytes (413 `too_large`). This version has `GET /passes`,
+`POST /passes/activate` and the operator routes below; `POST /passes/recover` and
+`POST /admin/passes/:id/revoke` belong to later changes and answer 404 `not_found`.
+
+A purchase proof is exactly `{platform: "ios", signedTransaction}` (the StoreKit 2
+JWS: three base64url parts, at most 32,768 characters) or
+`{platform: "android", purchaseToken}` (1–8,192 characters, no whitespace). On
+`activate` an Android proof may add `"preconsume": true`, sent just before the app
+consumes a purchase. Any other key or value is 400 `invalid_request`. An iOS proof
+whose payload cannot be read, or lacks numeric transaction ids or a
+`Production`/`Sandbox` environment, is 400 `purchase_invalid` before anything is
+counted. The payload is read only to find the ledger row and to check that
+remote-signaling's answer is about the same transaction; remote-signaling checks the
+signature.
+
+### `GET /passes` (owner key)
+
+200 `{v: 1, enabled, sales, purchasable, products, binding, passes, owner}`:
+
+| Key           | Configured                                                                                                                              | Not configured                |
+| ------------- | --------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------- |
+| `enabled`     | `true`                                                                                                                                  | `false`                       |
+| `sales`       | `"open"` or `"ended"`                                                                                                                   | `null`                        |
+| `purchasable` | `true` only while sales are open and the contract is Trial, expired, or ends within 12 UTC calendar months of now                       | `false`                       |
+| `products`    | `{ios, android}` store product ids                                                                                                      | `null`                        |
+| `binding`     | The contract's binding value, an upper-case UUID                                                                                        | `null`; none derived or saved |
+| `passes`      | This contract's passes, earliest start first: `{id, platform, environment, productId, state, purchasedAt, appliedAt, startsAt, endsAt}` | The same                      |
+| `owner`       | As in `GET /owner`                                                                                                                      | The same                      |
+
+A pass item never carries the store reference, the order key, marks or re-check
+bookkeeping. Errors: 401 `unauthorized`, 429 `rate_limited`. `purchasable` only
+steers the app: a verified payment is never refused because of the time left, and
+ended sales do not stop activation.
+
+**The binding.** The binding value is derived from `CLUB_MANAGED_SECRET` and the
+owner id, saved the first time a configured service answers `GET /passes`, and read
+from the ledger afterwards; rotating the owner key does not change it. The app hands
+it to the store (Apple `appAccountToken`, Google Play `obfuscatedAccountId`). A
+purchase is applied only to the contract whose saved binding equals the one
+remote-signaling reports for it: a purchase without one is 409 `pass_unbound`; any
+other value, or a contract that has no saved binding yet, is 409
+`pass_bound_elsewhere`.
+
+### `POST /passes/activate` (owner key)
+
+| Status | Body or code                                                | When                                                                                                                                                                                             |
+| ------ | ----------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| 200    | `{v: 1, result: "applied", owner, limits, clubs, benefits}` | Applied by this request; the last four keys are those of `GET /owner`                                                                                                                            |
+| 200    | `{v: 1, result: "already-applied", …}`                      | Already applied to this contract                                                                                                                                                                 |
+| 202    | `{v: 1, result: "pending"}`                                 | The Android payment is not complete; nothing is stored, the attempt stays counted                                                                                                                |
+| 400    | `invalid_request`                                           | Body shape or content type (413 `too_large` above 34,000 bytes)                                                                                                                                  |
+| 400    | `purchase_invalid`                                          | Unreadable iOS payload; remote-signaling answers the purchase is invalid or not found; a test purchase on a deployment set to refuse test purchases (a setting described later; nothing written) |
+| 401    | `unauthorized`                                              | Bad key, or the key was replaced during the request                                                                                                                                              |
+| 404    | `passes_disabled`                                           | Not configured                                                                                                                                                                                   |
+| 409    | `pass_bound_elsewhere` + `appliedElsewhere`                 | The purchase's binding is not this contract's; `appliedElsewhere` says whether it was applied to another contract                                                                                |
+| 409    | `pass_unbound`                                              | The purchase carries no binding                                                                                                                                                                  |
+| 409    | `pass_revoked`                                              | Refunded or revoked; never says on which contract                                                                                                                                                |
+| 429    | `rate_limited`                                              | See [Limits](#limits)                                                                                                                                                                            |
+| 503    | `pass_verification_unavailable`                             | A deployment day cap or unpaid share is used up; remote-signaling failed, timed out (25 s), answered malformed or about another product; see the log lines below                                 |
+
+A new pass starts at the request's time for a Trial (suspended or not) or an expired
+Basic contract, and at the current expiry for an active Basic one. It ends 12
+calendar months later in UTC (a start on 29 February ends on 28 February). The
+contract becomes Basic with that expiry; clubs, members and keys are unchanged. One
+purchase extends one contract once.
+
+Some answers come from the ledger without asking remote-signaling and without
+counting an attempt: an Android purchase already applied to this contract
+(`already-applied`), applied to another contract or kept from a deleted one
+(`pass_bound_elsewhere`, `appliedElsewhere: true`), or revoked (`pass_revoked`). An
+iOS purchase is answered from the ledger only when its row is this contract's own
+(`already-applied` or `pass_revoked`); when such a proof carries another transaction
+id than the one stored, the pass is marked `transaction_differs` once. `preconsume`
+always asks remote-signaling, except for a revoked purchase. A refund reported by
+remote-signaling is applied (see [The refund rule](#the-refund-rule)) and answered
+409 `pass_revoked` before any binding is compared, whoever sent it.
+
+No pass answer is logged with request data. Besides lines naming a malformed pass
+setting, the pass code writes only these fixed error lines:
+`pass verifier answered another product` (a 503: the two services disagree on the
+product ids), `pass verification refused: <code>` (a 503: one of remote-signaling's
+fixed refusal codes other than its budget, invalid, not-found or unavailable ones) and
+`pass reference could not be opened` (a stored iOS reference could not be unsealed;
+the purchase is still answered from the ledger, without the transaction id
+comparison).
+
+### Limits
+
+| Limit                                                                                | Value                                                               | Over it                             |
+| ------------------------------------------------------------------------------------ | ------------------------------------------------------------------- | ----------------------------------- |
+| Owner routes, both pass routes included                                              | 60 a minute per contract (memory)                                   | 429 `rate_limited`                  |
+| `activate` attempts that reach remote-signaling, `preconsume` included, per contract | 6 per UTC clock hour and 24 per UTC day (registry)                  | 429 `rate_limited`                  |
+| The deployment's day caps (UTC day, registry): one budget for all its contracts      | `activate` 450, `preconsume` 225 (defaults)                         | 503 `pass_verification_unavailable` |
+| The unpaid shares of those caps (registry)                                           | `activate` 300, `preconsume` 75 (defaults)                          | 503 `pass_verification_unavailable` |
+| Attempts of unpaid contracts per client address (memory, sliding)                    | 12 an hour; IPv6 counted by its /64, an IPv4-mapped address as IPv4 | 429 `rate_limited`                  |
+
+A contract is unpaid when it has no applied production pass: every Trial, an
+operator-granted Basic that never bought, one whose only production pass was
+revoked, and one whose applied passes are all test purchases. The day caps and their
+shares are defaults that a setting scales (described when the feature is complete);
+the per-contract counts are fixed. Refusals come in this order: the contract's hour,
+its day, the deployment's day cap, the unpaid share, then the address limiter, which
+is consulted only for an attempt the registry counts allow, so a refused attempt
+spends no address unit. A counted attempt is never returned, whatever the answer,
+`pending` included. The registry counts survive restarts; the address limiter lives
+in the memory of the directory object (Workers) or the process (Node) and is emptied
+by an eviction or a restart. Its client address is `CF-Connecting-IP` on Workers; on
+Node it is the first `X-Forwarded-For` hop unless `CLUB_TRUST_PROXY=0`, so without a
+proxy that replaces that header a caller chooses its own key.
+
+### The refund rule
+
+In this version a refund is found only when that purchase is sent again to
+`POST /passes/activate` (normally the app's `preconsume` send on Android). There are
+no re-checks yet and no route that revokes a production pass, so a refund made in a
+store console, or one Apple reports, changes nothing here until then.
+
+When remote-signaling reports a refund of a pass applied to a live contract, the
+pass is revoked and its sealed reference cleared. Whether time is taken back depends
+on whether the contract's ledger is **consistent**: its applied passes do not
+overlap, and the expiry is at or after the last applied pass's end.
+
+- Consistent: the unexpired part of the refunded pass (from the later of its start
+  and now, to its end) is subtracted from the expiry, and every later pass moves
+  earlier by the same length (in milliseconds, not calendar months). The expiry never
+  moves before the moment the refund was found.
+- Not consistent: nothing is subtracted or moved, and the pass is marked
+  `refund_review`. Every refund on that contract goes to review until the ledger is
+  consistent again.
+
+A lowering that cuts into a pass's interval makes the ledger inconsistent, whether it
+was forced, raced an activation, or was made by older code. A refund of a purchase
+that was never applied is kept as a revoked row with no contract. A revoked pass
+never becomes applied again.
+
+**Settling a `refund_review`.** The pass was revoked without changing the expiry. Set
+the expiry from the contract as it is now: the end of the last remaining applied
+pass (or the present moment when none remains), plus any time you mean to grant,
+with `force: true` when that lowers the current expiry. Never subtract the reviewed
+pass's stored interval: after other refunds on the contract it no longer says how
+much is left. No operator route lists one contract's passes: take `ownerId` from
+`GET /admin/passes/:id`, then read the passes from the owner's own `GET /passes`
+answer or, on Node, from `managed_passes` in the registry (rows with that
+`owner_id`, `state = 'applied'` and `applied_at` set).
+
+### Operator routes
+
+All need `Authorization: Bearer <CLUB_MANAGED_ADMIN_KEY>` (401 `unauthorized`
+otherwise).
+
+| Method and path                                    | Input                               | Result                                                                                                             |
+| -------------------------------------------------- | ----------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
+| `GET /admin/passes/:id`                            | —                                   | `{pass, marks: [{kind, createdAt}]}`, the pass's own marks oldest first; 404 `not_found` for an unknown id         |
+| `GET /admin/passes?filter=test\|marked&after=<id>` | —                                   | `{passes, nextCursor}`, 50 a page by id; `nextCursor` is the page's last id when another page follows, else `null` |
+| `POST /admin/passes/lookup`                        | Exactly one store reference (below) | `{passes}`, empty when nothing matches                                                                             |
+| `PATCH /admin/owners/:id`                          | `{plan?, validUntil, force?}`       | As before, with the `force` rule below                                                                             |
+
+`filter` is required: `test` lists test purchases, `marked` passes with at least one
+mark. Any other value, or a cursor that is not a pass id, is 400 `invalid_request`.
+A path whose id is not 32 lower-case hex characters is not a route (404
+`not_found`). The two `GET` routes answer whether or not the pass settings are
+present, because rows outlive the configuration. `lookup` needs the
+complete pass configuration and answers 404 `passes_disabled` without it. Its body
+is exactly one of `{platform: "android", orderId}` (the Google Play order id as the
+store prints it), `{platform: "android", purchaseToken}` or
+`{platform: "ios", originalTransactionId}` (digits); anything else is 400
+`invalid_request`. Both test and production are searched. The reference goes in the
+body, never the URL, and is neither echoed nor logged. Turn an Apple order number
+into its original transaction id with Apple's own tools first.
+
+The operator's pass is
+`{id, ownerId, platform, environment, productId, state, purchasedAt, appliedAt, startsAt, endsAt, acknowledged, verifiedAt, nextCheck, checkFailures}`,
+never the sealed reference or the order key; `ownerId` is `null` for a purchase
+refunded before it was applied and for a deleted contract's rows.
+`GET /admin/passes/:id` carries the pass id (a hash, not a store reference) in its
+path, so the Node request log prints it.
+
+**`force`.** `force` must be absent or a boolean on every deployment (400
+`invalid_request` otherwise). Lowering the expiry of a contract that has at least
+one applied pass (any environment, past intervals included) below its current value
+answers 409 `force_required` and writes nothing, unless `force: true`. The rule
+holds whether or not the pass settings are present: a ledger with rows is enough.
+Raising the expiry or setting the same value needs no force. A forced lowering
+writes the expiry and the contract's `force_lowered` mark in one transaction; the
+mark keeps the time of the latest forced lowering. No route shows `force_lowered`:
+`GET /admin/passes/:id` returns a pass's own marks only, so the mark stays in the
+registry and cannot be read through the API.
+
+| Mark                  | On       | Written when                                                                              |
+| --------------------- | -------- | ----------------------------------------------------------------------------------------- |
+| `transaction_differs` | Pass     | An iOS proof of an applied pass carries another transaction id than the one stored        |
+| `refund_review`       | Pass     | A refund was found while the contract's ledger was not consistent; nothing was subtracted |
+| `force_lowered`       | Contract | `PATCH … force: true` lowered the expiry of a contract with an applied pass               |
+
+The registry also has room for three re-check marks (`recheck_gave_up`,
+`store_not_found`, `store_invalid`) that nothing in this version writes. Marks are
+history; no route clears them.
+
+### What the ledger keeps
+
+Per purchase: its id (a hash of platform, environment, app, product and the store
+reference — the Apple original transaction id or the Play purchase token), the
+contract, platform, test or production, product, the store's purchase time, when it
+was applied, its interval, whether the store reports it acknowledged, its state, when
+the last verified answer was acted on, re-check bookkeeping (nothing acts on it yet),
+the store reference sealed with AES-GCM (the applied proof's Apple transaction id or
+the Play token), and, when remote-signaling returned a Google order id, a keyed hash
+of it. Per contract: the binding value. Counters: bucket, contract id or call kind,
+hour or day and count; a count deletes its bucket's older periods. Marks: kind, pass
+or contract, time.
+
+Never stored and never logged: the signed transaction; a purchase token, transaction
+id or order id in clear; the payload's `appAccountToken` (only the club's own
+binding is kept); store account or device ids; IP addresses in the registry (the
+address limiter keeps its keys, an IPv4 address in clear and an IPv6 address as its
+/64, in memory until the process or directory object restarts or is evicted, or
+until it drops stale keys after holding 10,000); request bodies; remote-signaling's
+answers; anything about a pending purchase. The pass code logs only fixed lines.
+
+**Rollback.** An older version ignores the four pass tables and starts normally.
+Contracts already extended keep their expiry. The older code ignores `force` and
+writes no mark, so while rolled back, do not lower the expiry of a contract with an
+applied pass: a lowering then that cuts into a pass sends that contract's refunds to
+review.
+
+### Whole-contract deletion
+
+Decided (simple-games `managed-clubs.md` §9, `club.md` §14 decision 59): a deleted
+contract's pass rows are kept, without their contract. There is no route. This is a
+Node runbook for the pass part of a deletion; run it with the server stopped,
+against `CLUB_DATA_DIR/managed/directory.sqlite`, in one transaction, before
+anything else of the contract is removed. In the `sqlite3` shell, bind the owner id
+first with `.parameter set :owner '<owner id>'`. This repository has no means to run
+it on Workers: the directory object exposes only its routes, and a route for
+deletion would be a later change.
+
+```sql
+BEGIN IMMEDIATE;
+UPDATE managed_passes
+   SET owner_id = NULL, reference_sealed = NULL, order_key = NULL, next_check = NULL
+ WHERE owner_id = :owner;
+DELETE FROM managed_pass_marks WHERE owner_id = :owner;
+DELETE FROM managed_pass_bindings WHERE owner_id = :owner;
+COMMIT;
+```
+
+Removing the contract itself (its owner row, its clubs' registry rows and each
+club's own database, `CLUB_DATA_DIR/managed/<club id>.sqlite`) is not described
+here: whole-contract deletion is not implemented (see
+[Expiry and data access](#expiry-and-data-access)).
+
+A kept row keeps its id, platform, environment, product, state, times, interval,
+acknowledgement, re-check failures and its pass marks; it loses its contract, sealed
+reference, order-key hash and next re-check. The contract's binding and its
+`force_lowered` mark are deleted, so nothing in a kept row says whose it was.
+Counter rows that name the contract are left until the next count in a later period
+of their bucket. The statistics keep counting the rows. A refund found later on a
+kept row only changes its state and the time it was last verified; no expiry moves.
+
+When another contract sends such a purchase again, an Android purchase is answered
+from the ledger with 409 `pass_bound_elsewhere`, `appliedElsewhere: true`; an iOS
+purchase gets the same answer after remote-signaling has verified it; a revoked one
+gets 409 `pass_revoked`. No answer separates "applied to another live contract" from
+"applied to a deleted contract".
+
 ## Validation and deployment boundary
 
 `pnpm test` runs the shared API contract against both Node and Workers, including
 Trial bootstrap/idempotency, quota races, upgrades with preserved records and keys,
 admission, private discovery, cross-club credential isolation, 49/50-member benefit
 transitions, expiry, the floor after Basic expiry and the stopped membership mark,
-reconnect, credential rotation and deletion propagation. Store-level crash and
-concurrency tests run on Node. remote-signaling's reading of the stopped mark is
+reconnect, credential rotation and deletion propagation, and the pass ledger,
+activation and the operator's `force` against a stubbed remote-signaling. Store-level
+crash and concurrency tests run on Node, as do the pass ledger's own tests: the
+transaction blocks and their rollback, the refund rule's worked examples and the
+whole-contract deletion statements. remote-signaling's reading of the stopped mark is
 tested only on its side, against a stubbed club; the two services have not been run
-together. `pnpm typecheck`, `pnpm lint` and
+together, neither for that mark nor for the pass, and no real store has answered the
+pass code. On Workers no test observes the `force_lowered` mark or the rollback of a
+forced lowering's block (those registry-level tests run on Node), and no test covers
+the Workers transaction wrapper's refusal of asynchronous or nested blocks.
+`pnpm typecheck`, `pnpm lint` and
 `pnpm format:check` cover the source. `pnpm build:worker` and `pnpm build:staging`
 are dry runs and do not deploy. CI performs both Worker builds.
 
@@ -293,7 +586,7 @@ hop; record summaries read retained records rather than precomputed usage totals
 Before enabling a paid service, measure realistic request rates, SQLite reads and
 writes, object duration and stored data for Basic clubs, including public-feed
 traffic, free Trial creation/retention and the bounded owner-benefit refresh reads.
-Choose pricing and billing rules from those measurements, implement the
-checkout/renewal/cancellation lifecycle, and complete translation and device
-review. Plus and MAX stay unavailable until their capacity and cost bounds have
-been demonstrated. The code does not assert that any proposed price covers costs.
+Choose pricing and billing rules from those measurements, complete the 12-month pass
+and the cancellation and retention rules, and complete translation and device
+review. Plus and MAX stay unavailable until their capacity and cost bounds have been
+demonstrated. The code does not assert that any proposed price covers costs.

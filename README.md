@@ -32,7 +32,9 @@ present but unavailable. The matching client and product contract live in
 simple-games `docs/architecture/managed-clubs.md`. See [the managed runbook](docs/managed.md)
 for configuration, Trial bootstrap, operator-issued Basic upgrades, the conditional
 50-member owner ad-removal benefit, access-key recovery and release
-gates. Pricing and checkout are not implemented, and this does not deploy or alter
+gates. Pricing is not part of this repository. A 12-month pass ledger verified
+through remote-signaling is being added (docs/managed.md); it is not enabled in
+`wrangler.toml` and no purchase screen has shipped. This does not deploy or alter
 the existing public service.
 
 ## Deploy
@@ -286,8 +288,17 @@ the figures the result screen showed), the owner's referral link if they set
 one, and the time of the last write. Nothing about a device, an OS, a
 location, or a game's progress.
 
-Logged: one line per request — method, path, status, milliseconds. No bodies,
-no tokens; the invite token travels in the URL fragment and never reaches the
+Managed hosting also keeps, per pass purchase, a purchase hash, the contract
+it extended, platform, test or production, product, times, interval, whether
+the store reports it acknowledged, state, re-check bookkeeping, a sealed
+store reference and a keyed hash of a Google order id; per contract, one
+binding value and its attempt counts by UTC hour and day; and operator marks
+on passes and contracts. Never a receipt, a purchase token or order id in
+clear, an e-mail address or a device id.
+
+Logged: one line per request — method, path, status, milliseconds — plus
+fixed error lines without request data (see docs/managed.md). No bodies, no
+tokens; the invite token travels in the URL fragment and never reaches the
 server at all.
 
 ## Development
