@@ -21,6 +21,7 @@ import {
   passSettingsFrom,
   type PassEnvironment,
   type PassPlatform,
+  type PassSettings,
 } from '../src/managed/pass.js';
 import { PassLedger, type Atomic, type CounterKey } from '../src/managed/passLedger.js';
 import {
@@ -30,7 +31,7 @@ import {
   takeActivateCounters,
   type PassBlockDeps,
 } from '../src/managed/passRoutes.js';
-import type { PassAnswer } from '../src/managed/passVerifier.js';
+import type { PassAnswer, PassFetch } from '../src/managed/passVerifier.js';
 import { ManagedStore, type ManagedOwner } from '../src/managed/store.js';
 import {
   MANAGED_ADMIN_KEY,
@@ -1099,6 +1100,8 @@ interface RouteApp {
   now: Date;
   /** While set, a `run` statement it matches throws, as a failed write would. */
   failRuns: RegExp | null;
+  /** The settings the API reads on each request; a test may replace them, as a redeploy would. */
+  passes: { settings: PassSettings };
   /**
    * One entry per block the routes open from now on, in order: a function runs just before that
    * block, outside any transaction — the moment between a route's last await and its block.
@@ -1174,10 +1177,12 @@ async function routeApp(): Promise<RouteApp> {
   const unreachable = (): never => {
     throw new Error('no tenant in these tests');
   };
+  const verifier: PassFetch = (url, init) => globalThis.fetch(url, init);
+  const passes = { ledger, settings, verifier };
   const api = createManagedApi({
     store,
     config: managed,
-    passes: { ledger, settings, verifier: (url, init) => globalThis.fetch(url, init) },
+    passes,
     transport: {
       initialize: async () => unreachable(),
       connect: async () => unreachable(),
@@ -1196,6 +1201,7 @@ async function routeApp(): Promise<RouteApp> {
     block: base,
     now: new Date('2026-09-09T09:00:00.000Z'),
     failRuns: null,
+    passes,
     beforeBlocks: [],
     async call(method, path, init = {}) {
       const bytes =
@@ -1560,5 +1566,297 @@ describe('the activate route on a registry file', () => {
     for (const secret of [signed, TOKEN, TOKEN_2, OTID, TID, ORDER]) {
       expect(everything).not.toContain(secret);
     }
+  });
+});
+
+// ---------------------------------------------------------------------------------------------
+// The operator's side on a registry file: the contract mark `force_lowered`, which no route
+// shows, the forced write as one block, and the statistics with and without a ledger.
+// ---------------------------------------------------------------------------------------------
+
+describe('the operator routes on a registry file', () => {
+  let app: RouteApp;
+  let serial = 0;
+
+  beforeEach(async () => {
+    app = await routeApp();
+  });
+  afterEach(async () => {
+    await app.close();
+    expect(app.stub.problems).toEqual([]);
+  });
+
+  async function paidOwner(token = TOKEN): Promise<{ id: string; token: string }> {
+    serial += 1;
+    const created = await app.call('POST', '/admin/owners', {
+      token: MANAGED_ADMIN_KEY,
+      body: { reference: `operator_owner_${serial}`, plan: 'trial', validUntil: null },
+    });
+    expect(created.status).toBe(201);
+    const who = { id: String(created.json.owner.id), token: String(created.json.ownerToken) };
+    const binding = String((await app.call('GET', '/passes', { token: who.token })).json.binding);
+    app.stub.respond((call) => ok(call, { binding }));
+    const applied = await app.call('POST', '/passes/activate', {
+      token: who.token,
+      body: { platform: 'android', purchaseToken: token },
+      ip: `198.51.100.${serial}`,
+    });
+    expect(applied.json.result).toBe('applied');
+    return who;
+  }
+
+  const patch = (who: { id: string }, body: Record<string, unknown>) =>
+    app.call('PATCH', `/admin/owners/${who.id}`, { token: MANAGED_ADMIN_KEY, body });
+  const expiry = (who: { id: string }) =>
+    app.driver.get('SELECT valid_until FROM managed_owners WHERE id = ?', who.id)?.valid_until;
+  const contractMarks = () =>
+    app.driver.all(
+      'SELECT kind, pass_id, owner_id, created_at FROM managed_pass_marks WHERE owner_id IS NOT NULL',
+    );
+
+  it('writes the forced expiry and the force_lowered mark together, and moves the mark', async () => {
+    const who = await paidOwner();
+    // 2026-09-09T09:00 → 2027-09-09T09:00. Raising, keeping, and force on either: no mark.
+    for (const body of [
+      { validUntil: '2027-10-01T00:00:00.000Z' },
+      { validUntil: '2027-10-01T00:00:00.000Z', force: true },
+      { validUntil: '2027-11-01T00:00:00.000Z', force: true },
+    ]) {
+      expect((await patch(who, body)).status).toBe(200);
+    }
+    expect(contractMarks()).toEqual([]);
+    // Refused without force: neither the expiry nor a mark.
+    app.now = new Date('2026-10-01T00:00:00.000Z');
+    expect((await patch(who, { validUntil: '2027-01-01T00:00:00.000Z' })).status).toBe(409);
+    expect(expiry(who)).toBe('2027-11-01T00:00:00.000Z');
+    expect(contractMarks()).toEqual([]);
+    expect((await patch(who, { validUntil: '2027-01-01T00:00:00.000Z', force: true })).status).toBe(
+      200,
+    );
+    expect(expiry(who)).toBe('2027-01-01T00:00:00.000Z');
+    expect(contractMarks()).toEqual([
+      {
+        kind: 'force_lowered',
+        pass_id: null,
+        owner_id: who.id,
+        created_at: '2026-10-01T00:00:00.000Z',
+      },
+    ]);
+    // A second forced lowering moves the one mark to its own request's time.
+    app.now = new Date('2026-11-15T12:00:00.000Z');
+    expect((await patch(who, { validUntil: '2026-12-01T00:00:00.000Z', force: true })).status).toBe(
+      200,
+    );
+    expect(expiry(who)).toBe('2026-12-01T00:00:00.000Z');
+    expect(contractMarks()).toEqual([
+      {
+        kind: 'force_lowered',
+        pass_id: null,
+        owner_id: who.id,
+        created_at: '2026-11-15T12:00:00.000Z',
+      },
+    ]);
+  });
+
+  it('guards a lowering, and marks the forced one, once the pass settings are gone', async () => {
+    const who = await paidOwner();
+    // The verification target removed, as a deployment that stopped selling passes would be.
+    app.passes.settings = passSettingsFrom(
+      passVars({ stub: app.stub }),
+      { secret: MANAGED_SECRET, adminKey: MANAGED_ADMIN_KEY },
+      false,
+    );
+    expect(app.passes.settings.enabled).toBe(false);
+    app.now = new Date('2026-10-01T00:00:00.000Z');
+    const refused = await patch(who, { validUntil: '2027-01-01T00:00:00.000Z' });
+    expect(refused.status).toBe(409);
+    expect(refused.json.error.code).toBe('force_required');
+    expect(expiry(who)).toBe('2027-09-09T09:00:00.000Z');
+    expect(contractMarks()).toEqual([]);
+    expect((await patch(who, { validUntil: '2027-01-01T00:00:00.000Z', force: true })).status).toBe(
+      200,
+    );
+    expect(expiry(who)).toBe('2027-01-01T00:00:00.000Z');
+    expect(contractMarks()).toEqual([
+      {
+        kind: 'force_lowered',
+        pass_id: null,
+        owner_id: who.id,
+        created_at: '2026-10-01T00:00:00.000Z',
+      },
+    ]);
+  });
+
+  it('rolls the forced expiry back with the mark that failed (one block)', async () => {
+    const who = await paidOwner();
+    app.failRuns = /^INSERT INTO managed_pass_marks/;
+    const reply = await patch(who, { validUntil: '2026-12-01T00:00:00.000Z', force: true });
+    app.failRuns = null;
+    expect(reply.status).toBe(500);
+    expect(reply.json.error.code).toBe('internal_error');
+    expect(expiry(who)).toBe('2027-09-09T09:00:00.000Z');
+    expect(contractMarks()).toEqual([]);
+    // Nothing is left open on the connection: the same request now succeeds.
+    expect((await patch(who, { validUntil: '2026-12-01T00:00:00.000Z', force: true })).status).toBe(
+      200,
+    );
+    expect(expiry(who)).toBe('2026-12-01T00:00:00.000Z');
+    expect(contractMarks()).toHaveLength(1);
+  });
+
+  it('E4b with the force_lowered mark deleted gives the same numbers', async () => {
+    app.now = new Date('2026-01-10T00:00:00.000Z');
+    const who = await paidOwner();
+    expect(expiry(who)).toBe('2027-01-10T00:00:00.000Z');
+    expect((await patch(who, { validUntil: '2027-07-10T00:00:00.000Z' })).status).toBe(200);
+    app.now = new Date('2026-03-01T00:00:00.000Z');
+    expect((await patch(who, { validUntil: '2027-04-10T00:00:00.000Z', force: true })).status).toBe(
+      200,
+    );
+    expect(contractMarks()).toHaveLength(1);
+    app.driver.run('DELETE FROM managed_pass_marks WHERE owner_id = ?', who.id);
+    expect(contractMarks()).toEqual([]);
+    app.now = new Date('2026-04-01T00:00:00.000Z');
+    const binding = String((await app.call('GET', '/passes', { token: who.token })).json.binding);
+    app.stub.respond((call) => ok(call, { binding, state: 'refunded' }));
+    const refunded = await app.call('POST', '/passes/activate', {
+      token: who.token,
+      body: { platform: 'android', purchaseToken: TOKEN, preconsume: true },
+    });
+    expect(refunded.status).toBe(409);
+    expect(refunded.json.error.code).toBe('pass_revoked');
+    expect(expiry(who)).toBe('2026-06-30T00:00:00.000Z');
+    expect(app.driver.all('SELECT kind FROM managed_pass_marks WHERE pass_id IS NOT NULL')).toEqual(
+      [],
+    );
+  });
+
+  it('counts a detached applied row as applied in GET /admin/stats', async () => {
+    const who = await paidOwner();
+    await paidOwner(TOKEN_2);
+    const stats = async () =>
+      (await app.call('GET', '/admin/stats', { token: MANAGED_ADMIN_KEY })).json.passes;
+    expect(await stats()).toEqual({ applied: 2, revoked: 0, refundedBeforeApplied: 0, test: 0 });
+    // The option-A runbook's statements for one contract.
+    const sqlite = new DatabaseSync(app.registryPath);
+    sqlite.exec('PRAGMA foreign_keys = ON');
+    sqlite.exec('BEGIN IMMEDIATE');
+    sqlite
+      .prepare(
+        `UPDATE managed_passes
+           SET owner_id = NULL, reference_sealed = NULL, order_key = NULL, next_check = NULL
+         WHERE owner_id = :owner`,
+      )
+      .run({ owner: who.id });
+    sqlite.prepare('DELETE FROM managed_pass_bindings WHERE owner_id = :owner').run({
+      owner: who.id,
+    });
+    sqlite.prepare('DELETE FROM managed_owners WHERE id = :owner').run({ owner: who.id });
+    sqlite.exec('COMMIT');
+    sqlite.close();
+    expect(await stats()).toEqual({ applied: 2, revoked: 0, refundedBeforeApplied: 0, test: 0 });
+    const detached = candidateId('android', 'production', PRODUCT, TOKEN);
+    const reply = await app.call('GET', `/admin/passes/${detached}`, { token: MANAGED_ADMIN_KEY });
+    expect(reply.json.pass).toMatchObject({ ownerId: null, state: 'applied' });
+  });
+});
+
+describe('the managed API built without a ledger', () => {
+  function bareApi() {
+    const { db } = open();
+    const store = new ManagedStore(db.driver);
+    const managed = { secret: MANAGED_SECRET, adminKey: MANAGED_ADMIN_KEY, corsOrigins: [] };
+    const unreachable = (): never => {
+      throw new Error('no tenant in these tests');
+    };
+    const api = createManagedApi({
+      store,
+      config: managed,
+      transport: {
+        initialize: async () => unreachable(),
+        connect: async () => unreachable(),
+        describe: async () => unreachable(),
+        rekeyOwner: async () => unreachable(),
+        authorizeOwner: async () => unreachable(),
+        admits: async () => unreachable(),
+        request: async () => unreachable(),
+      },
+    });
+    return async (method: string, path: string, body?: unknown) => {
+      const bytes =
+        body === undefined ? new Uint8Array(0) : new TextEncoder().encode(JSON.stringify(body));
+      const response = await api.handle({
+        method,
+        url: new URL(`http://club.test/api/v1/managed${path}`),
+        header: (name) => (name === 'authorization' ? `Bearer ${MANAGED_ADMIN_KEY}` : undefined),
+        body: {
+          contentLength: String(bytes.byteLength),
+          contentType: body === undefined ? undefined : 'application/json',
+          async *chunks() {
+            if (bytes.byteLength > 0) yield bytes;
+          },
+        },
+        clientIp: '192.0.2.1',
+        origin: 'http://club.test',
+        now: new Date('2026-09-09T09:00:00.000Z'),
+      });
+      return {
+        status: response.status,
+        json: response.body === null ? {} : (JSON.parse(response.body) as Reply['json']),
+      };
+    };
+  }
+
+  it('reports zero passes, has no pass routes, and checks force like everywhere else', async () => {
+    const call = bareApi();
+    const stats = await call('GET', '/admin/stats');
+    expect(stats.status).toBe(200);
+    expect(Object.keys(stats.json)).toEqual([
+      'generatedAt',
+      'owners',
+      'clubs',
+      'passes',
+      'perClub',
+    ]);
+    expect(stats.json.passes).toEqual({
+      applied: 0,
+      revoked: 0,
+      refundedBeforeApplied: 0,
+      test: 0,
+    });
+    for (const [method, path, body] of [
+      ['GET', '/admin/passes?filter=test', undefined],
+      ['GET', '/admin/passes/0123456789abcdef0123456789abcdef', undefined],
+      [
+        'POST',
+        '/admin/passes/lookup',
+        { platform: 'android', orderId: 'GPA.0000-0000-0000-00001' },
+      ],
+    ] as const) {
+      const reply = await call(method, path, body);
+      expect({ path, status: reply.status, code: reply.json.error.code }).toEqual({
+        path,
+        status: 404,
+        code: 'not_found',
+      });
+    }
+    const created = await call('POST', '/admin/owners', {
+      reference: 'bare_owner',
+      plan: 'basic',
+      validUntil: '2027-01-01T00:00:00.000Z',
+    });
+    expect(created.status).toBe(201);
+    const id = String(created.json.owner.id);
+    const refused = await call('PATCH', `/admin/owners/${id}`, {
+      validUntil: '2026-12-01T00:00:00.000Z',
+      force: 'yes',
+    });
+    expect(refused.status).toBe(400);
+    expect(refused.json.error.code).toBe('invalid_request');
+    const lowered = await call('PATCH', `/admin/owners/${id}`, {
+      validUntil: '2026-12-01T00:00:00.000Z',
+    });
+    expect(lowered.status).toBe(200);
+    expect(lowered.json.owner.validUntil).toBe('2026-12-01T00:00:00.000Z');
   });
 });

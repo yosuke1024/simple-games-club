@@ -41,7 +41,17 @@ import {
 } from './plans.js';
 import { UNPAID_ADDRESS_PER_HOUR, type PassSettings } from './pass.js';
 import type { PassLedger } from './passLedger.js';
-import { activatePass, getPasses, type PassContext } from './passRoutes.js';
+import {
+  activatePass,
+  adminPass,
+  adminPassList,
+  adminPassLookup,
+  forceRequired,
+  getPasses,
+  passStats,
+  renewOwnerGuarded,
+  type PassContext,
+} from './passRoutes.js';
 import type { PassFetch } from './passVerifier.js';
 import { ManagedStore, type ManagedClub, type ManagedOwner } from './store.js';
 import { managedMemberToken, type ManagedTransport } from './tenant.js';
@@ -145,6 +155,8 @@ export function createManagedApi(options: {
   passes?: { ledger: PassLedger; settings: PassSettings; verifier: PassFetch | null } | null;
 }): ManagedApi {
   const { store, config, transport } = options;
+  // Without a ledger the service has no pass routes at all: 404 `not_found`.
+  const passes = options.passes ?? null;
   const ownerLimiter = new RateLimiter(60, 60_000);
   const publicLimiter = new RateLimiter(60, 60_000);
   const trialLimiter = new RateLimiter(10, 60_000);
@@ -555,6 +567,7 @@ export function createManagedApi(options: {
               private: perClub.filter((club) => club.visibility === 'private').length,
               atCapacity: perClub.filter((club) => club.atCapacity).length,
             },
+            passes: passStats(passes?.ledger ?? null),
             perClub,
           });
         }
@@ -574,7 +587,18 @@ export function createManagedApi(options: {
               throw new ApiError(409, 'plan_unavailable', 'downgrading to Trial is not supported');
             }
             const until = validUntil(plan, input.validUntil);
-            store.renewOwner(owner.id, until, plan);
+            // The same operator API everywhere: checked whether or not a ledger exists.
+            if (input.force !== undefined && typeof input.force !== 'boolean')
+              throw invalidRequest('force must be a boolean');
+            const renewed = renewOwnerGuarded(
+              { store, ledger: passes?.ledger ?? null },
+              owner,
+              until,
+              plan,
+              input.force === true,
+              request.now,
+            );
+            if (renewed.kind === 'force-required') throw forceRequired();
             return json(200, {
               owner: ownerShape({ ...owner, plan, validUntil: until }, request.now),
             });
@@ -612,34 +636,43 @@ export function createManagedApi(options: {
           const owner = ownerAuth();
           return json(200, await ownerSpace(owner.id));
         }
-        // Without a ledger the service has no pass routes at all: 404 `not_found`.
-        const passes = options.passes ?? null;
-        if (passes !== null && path.startsWith(`${MANAGED_PREFIX}/passes`)) {
-          const context = (): PassContext => ({
-            store,
-            ledger: passes.ledger,
-            settings: passes.settings,
-            verifier: passes.verifier,
-            config,
-            transport,
-            withClubMutation,
-            atomic: passes.ledger.atomic,
-            unpaidAddressLimiter,
-            request,
-            json,
-            ownerAuth,
-            ownerAfterAwait,
-            ownerSpace,
-            ownerShape: (owner) => ownerShape(owner, request.now),
-            adminAuth,
-            readBody: async (limit) => {
-              bodyRead = true;
-              return readJsonObject(request.body, limit);
-            },
-          });
+        const context =
+          passes === null
+            ? null
+            : (): PassContext => ({
+                store,
+                ledger: passes.ledger,
+                settings: passes.settings,
+                verifier: passes.verifier,
+                config,
+                transport,
+                withClubMutation,
+                atomic: passes.ledger.atomic,
+                unpaidAddressLimiter,
+                request,
+                json,
+                ownerAuth,
+                ownerAfterAwait,
+                ownerSpace,
+                ownerShape: (owner) => ownerShape(owner, request.now),
+                adminAuth,
+                readBody: async (limit) => {
+                  bodyRead = true;
+                  return readJsonObject(request.body, limit);
+                },
+              });
+        if (context !== null && path.startsWith(`${MANAGED_PREFIX}/passes`)) {
           if (method === 'GET' && path === `${MANAGED_PREFIX}/passes`) return getPasses(context());
           if (method === 'POST' && path === `${MANAGED_PREFIX}/passes/activate`)
             return await activatePass(context());
+        }
+        if (context !== null && path.startsWith(`${MANAGED_PREFIX}/admin/passes`)) {
+          if (method === 'GET' && path === `${MANAGED_PREFIX}/admin/passes`)
+            return adminPassList(context());
+          if (method === 'POST' && path === `${MANAGED_PREFIX}/admin/passes/lookup`)
+            return await adminPassLookup(context());
+          const one = new RegExp(`^${MANAGED_PREFIX}/admin/passes/([0-9a-f]{32})$`).exec(path);
+          if (method === 'GET' && one !== null) return adminPass(context(), one[1]!);
         }
         if (method === 'POST' && path === `${MANAGED_PREFIX}/clubs`) {
           let owner = ownerAuth();

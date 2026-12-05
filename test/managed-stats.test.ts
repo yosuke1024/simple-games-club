@@ -77,6 +77,7 @@ describe('managed operator statistics', () => {
       generatedAt: START.toISOString(),
       owners: { total: 0, trial: 0, basic: 0, active: 0, expired: 0 },
       clubs: { total: 0, ready: 0, provisioning: 0, public: 0, private: 0, atCapacity: 0 },
+      passes: { applied: 0, revoked: 0, refundedBeforeApplied: 0, test: 0 },
       perClub: [],
     });
   });
@@ -93,6 +94,7 @@ describe('managed operator statistics', () => {
       generatedAt: START.toISOString(),
       owners: { total: 1, trial: 1, basic: 0, active: 1, expired: 0 },
       clubs: { total: 1, ready: 1, provisioning: 0, public: 0, private: 1, atCapacity: 0 },
+      passes: { applied: 0, revoked: 0, refundedBeforeApplied: 0, test: 0 },
       perClub: [
         {
           id: club.id,

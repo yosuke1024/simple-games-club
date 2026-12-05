@@ -6,7 +6,7 @@
  */
 import type { ApiRequest, ApiResponse } from '../http/api.js';
 import type { JsonObject } from '../http/body.js';
-import { ApiError } from '../http/errors.js';
+import { ApiError, invalidRequest, notFound } from '../http/errors.js';
 import type { ManagedConfig } from './api.js';
 import { active } from './floor.js';
 import {
@@ -18,16 +18,26 @@ import {
   dayOf,
   firstCheck,
   hourOf,
+  isPurchaseToken,
   orderKey,
   PASS_BODY_BYTES,
   parseProof,
   passBinding,
   refundPlan,
   type PassCaps,
+  type PassPlatform,
   type PassProof,
   type PassSettings,
 } from './pass.js';
-import type { Atomic, CounterKey, PassLedger, PassRow } from './passLedger.js';
+import {
+  passRecord,
+  type Atomic,
+  type CounterKey,
+  type PassLedger,
+  type PassRow,
+  type PassStats,
+} from './passLedger.js';
+import type { ManagedPlanId } from './plans.js';
 import {
   callVerifier,
   openReference,
@@ -506,4 +516,128 @@ export async function activatePass(ctx: PassContext): Promise<ApiResponse> {
       // The same answer as a key that no longer authenticates: the contract is simply gone.
       throw new ApiError(401, 'unauthorized', 'a valid owner access key is required');
   }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The operator's side
+// ---------------------------------------------------------------------------------------------
+
+export type RenewResult = { kind: 'renewed' } | { kind: 'force-required' };
+
+/**
+ * `PATCH /admin/owners/:id`'s write, once the request is valid (managed-clubs.md §9「期間の数え方」).
+ * Lowering the expiry of a contract that holds a pass not revoked — any, a past interval
+ * included — needs an explicit `force`, and the forced write carries the contract's
+ * `force_lowered` mark in the same block. Without a ledger nothing can hold a pass. Synchronous,
+ * so nothing applies a pass between the check and the write. Called only by the PATCH handler,
+ * never from inside a block: the `atomic` here is that route's one block.
+ */
+export function renewOwnerGuarded(
+  deps: { store: ManagedStore; ledger: PassLedger | null },
+  owner: ManagedOwner,
+  until: string | null,
+  plan: ManagedPlanId,
+  force: boolean,
+  now: Date,
+): RenewResult {
+  const { store, ledger } = deps;
+  // Rows outlive the configuration, so the rule holds whether or not passes are enabled.
+  const lowers =
+    ledger !== null &&
+    ledger.hasAppliedPass(owner.id) &&
+    until !== null &&
+    owner.validUntil !== null &&
+    until < owner.validUntil;
+  if (!lowers) {
+    store.renewOwner(owner.id, until, plan);
+    return { kind: 'renewed' };
+  }
+  if (!force) return { kind: 'force-required' };
+  ledger.atomic(() => {
+    store.renewOwner(owner.id, until, plan);
+    ledger.upsertContractMark('force_lowered', owner.id, now.toISOString());
+  });
+  return { kind: 'renewed' };
+}
+
+export const forceRequired = (): ApiError =>
+  new ApiError(
+    409,
+    'force_required',
+    'lowering the expiry of a contract with an applied pass needs force: true',
+  );
+
+/** `GET /admin/stats`'s `passes`; zeros where the service was built without a ledger. */
+export const passStats = (ledger: PassLedger | null): PassStats =>
+  ledger === null ? { applied: 0, revoked: 0, refundedBeforeApplied: 0, test: 0 } : ledger.stats();
+
+const PASS_ID = /^[0-9a-f]{32}$/;
+const TRANSACTION_ID = /^\d{1,32}$/;
+/** The verification service's plain Play order id: what it returns is all a row was keyed by. */
+const isOrderId = (value: unknown): value is string =>
+  typeof value === 'string' &&
+  /^[A-Za-z0-9._-]{1,256}$/.test(value) &&
+  value !== '.' &&
+  value !== '..';
+
+/** `GET /admin/passes/:id`: the pass and its marks, oldest first. */
+export function adminPass(ctx: PassContext, id: string): ApiResponse {
+  ctx.adminAuth();
+  const row = ctx.ledger.pass(id);
+  if (row === null) throw notFound('no such pass');
+  return ctx.json(200, { pass: passRecord(row), marks: ctx.ledger.marksOfPass(row.id) });
+}
+
+/** `GET /admin/passes?filter=test|marked&after=<id>`: one page by id. */
+export function adminPassList(ctx: PassContext): ApiResponse {
+  ctx.adminAuth();
+  const query = ctx.request.url.searchParams;
+  const filter = query.get('filter');
+  if (filter !== 'test' && filter !== 'marked') {
+    throw invalidRequest('filter must be test or marked');
+  }
+  const after = query.get('after');
+  if (after !== null && !PASS_ID.test(after)) throw invalidRequest('invalid pass cursor');
+  const page = ctx.ledger.list(filter, after);
+  return ctx.json(200, { passes: page.passes.map(passRecord), nextCursor: page.nextCursor });
+}
+
+/**
+ * `POST /admin/passes/lookup`: the passes one store reference names. The reference travels in
+ * the body, never the URL, and is neither echoed nor logged; it is turned into the ledger's keys
+ * here, with the products and the sealing secret, so the lookup needs the pass settings.
+ */
+export async function adminPassLookup(ctx: PassContext): Promise<ApiResponse> {
+  ctx.adminAuth();
+  const { ledger, settings } = ctx;
+  if (!settings.enabled) throw passesDisabled();
+  const input = await ctx.readBody(PASS_BODY_BYTES);
+  const keys = Object.keys(input).sort().join(',');
+  // Both environments: the operator asks about a purchase, not about where it was bought.
+  const byReference = (platform: PassPlatform, reference: string): PassRow[] =>
+    (['production', 'test'] as const)
+      .map((environment) =>
+        ledger.pass(candidateId(platform, environment, settings.products[platform], reference)),
+      )
+      .filter((row): row is PassRow => row !== null);
+  let rows: PassRow[];
+  if (input.platform === 'android' && keys === 'orderId,platform' && isOrderId(input.orderId)) {
+    rows = ledger.byOrderKey(orderKey(settings.sealingSecret, input.orderId));
+  } else if (
+    input.platform === 'android' &&
+    keys === 'platform,purchaseToken' &&
+    isPurchaseToken(input.purchaseToken)
+  ) {
+    rows = byReference('android', input.purchaseToken);
+  } else if (
+    input.platform === 'ios' &&
+    keys === 'originalTransactionId,platform' &&
+    typeof input.originalTransactionId === 'string' &&
+    TRANSACTION_ID.test(input.originalTransactionId)
+  ) {
+    rows = byReference('ios', input.originalTransactionId);
+  } else {
+    throw invalidRequest('the body must name exactly one store reference');
+  }
+  return ctx.json(200, { passes: rows.map(passRecord) });
 }

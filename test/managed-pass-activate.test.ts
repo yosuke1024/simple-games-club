@@ -853,7 +853,8 @@ describe('POST /passes/activate and the verification service', () => {
       }
       expect((await passes(who)).json.passes).toEqual([]);
       expect((await ownerOf(who)).plan).toBe('trial');
-    });
+      // Above the five seconds the log lines may take to arrive from workerd.
+    }, 30_000);
   }
 
   it('answers pending with 202, keeps nothing, and counts every pending send', async () => {
@@ -914,6 +915,16 @@ describe('POST /passes/activate limits', () => {
     expect(stub.calls).toHaveLength(calls);
   });
 
+  it('hands back no hourly unit of the contract for a purchase the service calls invalid', async () => {
+    await start();
+    const who = await owner();
+    fixed({ status: 400, body: { error: 'purchase-invalid' } });
+    for (let i = 0; i < 6; i += 1)
+      expectError(await activate(who, android(TOKEN)), 400, 'purchase_invalid');
+    expectError(await activate(who, android(TOKEN)), 429, 'rate_limited');
+    expect(stub.calls).toHaveLength(6);
+  });
+
   it('allows 24 a UTC day per contract, paid or not, until 00:00 UTC', async () => {
     await start();
     const who = await owner();
@@ -961,6 +972,38 @@ describe('POST /passes/activate limits', () => {
     const calls = stub.calls.length;
     expectError(await activate(q, android(TOKEN_3)), 503, 'pass_verification_unavailable');
     expect(stub.calls).toHaveLength(calls);
+  });
+
+  it('answers 503 from the club day cap itself, never handing a unit back', async () => {
+    // At 10 %, 45 activate attempts a day. Paying contracts only, so the unpaid share never
+    // answers, and each has hours and days of its own left when the cap is reached.
+    await start({ capPercent: 10 });
+    at('2026-09-08T09:00:00.000Z');
+    const p = await owner();
+    const q = await owner();
+    await buy(p, android(TOKEN));
+    await buy(q, android(TOKEN_2));
+    at('2026-09-09T09:00:00.000Z');
+    fixed({ status: 400, body: { error: 'purchase-invalid' } });
+    let sent = 0;
+    // Three hours of six each, then p's six and q's first three: 45.
+    for (let hour = 0; hour < 4; hour += 1) {
+      for (const who of [p, q]) {
+        for (let i = 0; i < 6 && sent < 45; i += 1, sent += 1)
+          expectError(await activate(who, android(TOKEN_3)), 400, 'purchase_invalid');
+      }
+      if (hour < 3) server.clock.advance(3_600_000);
+    }
+    expect(stub.calls).toHaveLength(2 + 45);
+    // q has used 3 of this hour and 21 of its day; only the club's day can answer.
+    expectError(await activate(q, android(TOKEN_3)), 503, 'pass_verification_unavailable');
+    server.clock.advance(1_800_000);
+    expectError(await activate(q, android(TOKEN_3)), 503, 'pass_verification_unavailable');
+    expect(stub.calls).toHaveLength(2 + 45);
+    // The next UTC day it reaches the service again.
+    at('2026-09-10T00:00:00.000Z');
+    expectError(await activate(q, android(TOKEN_3)), 400, 'purchase_invalid');
+    expect(stub.calls).toHaveLength(2 + 46);
   });
 
   it('keeps part of the day cap for paying contracts', async () => {
