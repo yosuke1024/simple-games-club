@@ -24,6 +24,7 @@ import {
 const ROOT = '/api/v1/managed';
 const TOKEN = 'fake-purchase-token-0001';
 const TOKEN_2 = 'fake-purchase-token-0002';
+const TOKEN_3 = 'fake-purchase-token-0003';
 const OTID = '2000000000000001';
 const OTID_2 = '2000000000000011';
 const TID = '2000000000000002';
@@ -106,8 +107,15 @@ const ios = (
   }),
 });
 
-const recover = (body: unknown, ip = freshAddress()): Promise<Reply> =>
-  server.api(`${ROOT}/passes/recover`, { body, headers: { 'X-Forwarded-For': ip } });
+/** Every recovery here; none of them, whatever it is refused for, is ever answered 401. */
+async function recover(body: unknown, ip = freshAddress()): Promise<Reply> {
+  const reply = await server.api(`${ROOT}/passes/recover`, {
+    body,
+    headers: { 'X-Forwarded-For': ip },
+  });
+  expect(reply.status).not.toBe(401);
+  return reply;
+}
 const activate = (who: Owner, body: unknown): Promise<Reply> =>
   server.api(`${ROOT}/passes/activate`, {
     token: who.token,
@@ -245,6 +253,31 @@ describe('POST /passes/recover', () => {
     expectError(await recover({ nonsense: true }), 404, 'passes_disabled');
   });
 
+  it('counts a sender before it says passes are off', async () => {
+    await start(null);
+    const address = '203.0.113.10';
+    for (let i = 0; i < 10; i += 1) {
+      expectError(await recover(android(TOKEN), address), 404, 'passes_disabled');
+    }
+    expectError(await recover(android(TOKEN), address), 429, 'rate_limited');
+  });
+
+  it('recovers with a test purchase where test purchases are accepted', async () => {
+    await start({ testPurchases: 'accept' });
+    const who = await owner();
+    const binding = await bindingOf(who);
+    answer({ binding, environment: 'test' });
+    expect((await activate(who, android(TOKEN))).json.result).toBe('applied');
+    const fresh = expectRecovered(await recover(android(TOKEN)), who, false);
+    answer({});
+    const again = expectRecovered(
+      await recover(ios(OTID, TID, { binding, environment: 'Sandbox' })),
+      fresh,
+      true,
+    );
+    expect((await passesOf(again)).map((pass) => pass.environment)).toEqual(['test', 'test']);
+  });
+
   it('refuses an iOS proof without a readable signedDate as invalid, asking nothing', async () => {
     await start();
     const who = await owner();
@@ -329,6 +362,41 @@ describe('POST /passes/recover', () => {
     expect((await ownerReply(who)).status).toBe(200);
   });
 
+  it('revokes a refunded purchase whatever binding the store answers with', async () => {
+    await start();
+    const who = await owner();
+    await buyAndroid(who);
+    await buyAndroid(who, TOKEN_2);
+    const other = await owner();
+    answer({ binding: await bindingOf(other), state: 'refunded' });
+    expectError(await recover(android(TOKEN)), 409, 'pass_revoked');
+    answer({ binding: null, state: 'refunded' });
+    expectError(await recover(android(TOKEN_2)), 409, 'pass_revoked');
+    expect((await passesOf(who)).map((pass) => pass.state)).toEqual(['revoked', 'revoked']);
+  });
+
+  it('records the store’s fresh answer on a purchase already on the contract', async () => {
+    await start();
+    const who = await owner();
+    await buyAndroid(who);
+    const [pass] = await passesOf(who);
+    const record = async (): Promise<Record<string, unknown>> => {
+      const reply = await server.api(`${ROOT}/admin/passes/${String(pass!.id)}`, {
+        token: MANAGED_ADMIN_KEY,
+      });
+      expect(reply.status).toBe(200);
+      return reply.json.pass as Record<string, unknown>;
+    };
+    expect(await record()).toMatchObject({ acknowledged: false });
+    server.clock.advance(3_600_000);
+    answer({ binding: await bindingOf(who), acknowledged: true });
+    expectRecovered(await recover(android(TOKEN)), who, false);
+    expect(await record()).toMatchObject({
+      acknowledged: true,
+      verifiedAt: server.clock.now.toISOString(),
+    });
+  });
+
   it('answers a pending purchase 404, keeps nothing, and counts the call', async () => {
     await start();
     const who = await owner();
@@ -365,6 +433,8 @@ describe('POST /passes/recover limits', () => {
     await start();
     let who = await owner();
     await buyAndroid(who);
+    // A second purchase of the same contract, refunded below.
+    await buyAndroid(who, TOKEN_3);
     const binding = await bindingOf(who);
     const before = stub.calls.length;
     // Refusals before the reissue use none of the three.
@@ -375,12 +445,21 @@ describe('POST /passes/recover limits', () => {
     answer({ binding: UNKNOWN_BINDING });
     expectError(await recover(android(TOKEN)), 404, 'pass_not_found');
     expectError(await recover(android(TOKEN_2)), 404, 'pass_not_found');
+    answer({ binding, state: 'refunded' });
+    expectError(await recover(android(TOKEN_3)), 409, 'pass_revoked');
+    expectError(
+      await recover(
+        ios(OTID, TID, { binding, signedDate: server.clock.now.getTime() - 25 * 3_600_000 }),
+      ),
+      409,
+      'pass_proof_stale',
+    );
     answer({ binding });
     for (let i = 0; i < 3; i += 1) who = expectRecovered(await recover(android(TOKEN)), who, false);
-    expect(stub.calls.length - before).toBe(6);
+    expect(stub.calls.length - before).toBe(7);
     expectError(await recover(android(TOKEN)), 429, 'recover_limited');
     // Answered before the service is asked.
-    expect(stub.calls.length - before).toBe(6);
+    expect(stub.calls.length - before).toBe(7);
     expect((await ownerReply(who)).status).toBe(200);
     at('2026-09-10T00:00:00.000Z');
     expectRecovered(await recover(android(TOKEN)), who, false);
@@ -420,7 +499,10 @@ describe('POST /passes/recover limits', () => {
     expectError(await recover(android(TOKEN), address), 429, 'rate_limited');
     expectError(await recover({ nonsense: true }, address), 429, 'rate_limited');
     expectError(await recover(android(TOKEN), freshAddress()), 404, 'pass_not_found');
-    server.clock.advance(60_001);
+    // A minute from the first of the ten, not from the refusals.
+    server.clock.advance(59_000);
+    expectError(await recover(android(TOKEN), address), 429, 'rate_limited');
+    server.clock.advance(1_001);
     expectError(await recover(android(TOKEN), address), 404, 'pass_not_found');
     expect(stub.calls).toHaveLength(0);
   });

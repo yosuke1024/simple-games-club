@@ -319,8 +319,9 @@ export type RecoverResult =
  * A verified purchase of this contract, turned into a new owner key: the pass is applied first
  * when it is an iOS purchase not yet on the ledger, then the key hash is replaced and the reissue
  * counted, all in the one block. The counter and the rotation commit together, so a reissue that
- * fails later, while the clubs are re-keyed, has still used one of the day's reissues. `now` is
- * the request's arrival time. Every return before the rotation writes nothing.
+ * fails later, while the clubs are re-keyed, has still used one of the day's reissues. A pass
+ * already on the contract records the store's fresh answer, as `activate` does. `now` is the
+ * request's arrival time. Every return before the rotation writes nothing.
  */
 export function recoverBody(
   deps: PassBlockDeps,
@@ -340,6 +341,8 @@ export function recoverBody(
   if (row !== null) {
     if (row.state === 'revoked') return { kind: 'revoked' };
     if (row.ownerId !== ownerId) return { kind: 'not-found' };
+    // No return follows: the update commits with the rotation or not at all.
+    ledger.touchApplied(row.id, v.acknowledged, now.toISOString());
     applied = false;
   } else if (v.platform === 'android') {
     // An Android contract is found only through a row it already holds.
@@ -385,7 +388,10 @@ export interface PassContext {
   unpaidAddressLimiter: AddressLimiter;
   /** `recover`'s per-sender limiter, asked before anything else on every recovery. */
   recoverLimiter: AddressLimiter;
-  /** The operator rotation's reissue (`api.ts`), after `rotate` has replaced the key hash. */
+  /**
+   * The operator rotation's reissue (`api.ts`). `rotate` names the new key and returns the
+   * rotated owner row; it replaces the key hash only for a caller that has not already done so.
+   */
   reissueOwnerKey(
     ownerId: string,
     rotate: () => { owner: ManagedOwner; tokenHash: string; ownerToken: string },
@@ -813,6 +819,21 @@ export async function recoverPass(ctx: PassContext): Promise<ApiResponse> {
     case 'rotated':
       break;
   }
+  const rotated = result.owner;
+  // Started with no await after the block, so no other rotation can come between the two. The
+  // block has already replaced the key hash; `rotate` only names the new key to the loop.
+  try {
+    await ctx.reissueOwnerKey(ownerId, () => ({ owner: rotated, tokenHash, ownerToken }));
+  } catch (error) {
+    // A club already holding a newer credential version refuses this one: another rotation won,
+    // which the registry shows on both runtimes (an error from a Durable Object loses its class).
+    if (keyReplaced(ctx, ownerId, tokenHash)) throw verificationUnavailable();
+    // The caller has no key, so a refusal must never read as one about a key.
+    if (error instanceof ApiError && error.status === 401) {
+      throw new Error('a club refused the reissued owner key', { cause: error });
+    }
+    throw error;
+  }
   if (!result.applied && proof.platform === 'ios') {
     // The pass was already on the contract: compare its transaction, as the light path of
     // activate does, so the operator hears of a second one. The answer does not depend on it.
@@ -827,21 +848,23 @@ export async function recoverPass(ctx: PassContext): Promise<ApiResponse> {
       );
     }
   }
-  const rotated = result.owner;
-  const reissued = await ctx.reissueOwnerKey(ownerId, () => ({
-    owner: rotated,
-    tokenHash,
-    ownerToken,
-  }));
-  // Another rotation won while the clubs were re-keyed: the key issued here is already dead.
-  if (reissued.replaced) throw verificationUnavailable();
+  // Read last, with no await before the answer: a key another rotation replaced meanwhile, here
+  // or at any await above, is never shown.
+  const current = ctx.store.owner(ownerId);
+  if (current === null || current.tokenHash !== tokenHash) throw verificationUnavailable();
   return ctx.json(200, {
     v: 1,
     result: 'recovered',
     applied: result.applied,
-    ownerToken: reissued.ownerToken,
-    owner: ctx.ownerShape(reissued.owner),
+    ownerToken,
+    owner: ctx.ownerShape(current),
   });
+}
+
+/** Whether the contract is still there and holds a key other than the one issued as `tokenHash`. */
+function keyReplaced(ctx: PassContext, ownerId: string, tokenHash: string): boolean {
+  const current = ctx.store.owner(ownerId);
+  return current !== null && current.tokenHash !== tokenHash;
 }
 
 // ---------------------------------------------------------------------------------------------

@@ -374,19 +374,19 @@ binding is compared, whoever sent it.
 `POST /passes/recover` takes no key: its body is a purchase proof without
 `preconsume`, and the contract the purchase belongs to gets a new owner key.
 
-| Status | Body or code                                              | When                                                                                                                                                                                                         |
-| ------ | --------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| 200    | `{v: 1, result: "recovered", applied, ownerToken, owner}` | A new owner key was issued; `ownerToken` is that key, shown only here; `applied` says whether this request also applied the purchase; `owner` is as in `GET /owner`                                          |
-| 400    | `invalid_request`                                         | Body shape or content type (413 `too_large` above 34,000 bytes)                                                                                                                                              |
-| 400    | `purchase_invalid`                                        | Unreadable iOS payload, or one without a numeric `signedDate`; remote-signaling answers the purchase is invalid; a test purchase on a deployment set to refuse test purchases (nothing written)              |
-| 404    | `passes_disabled`                                         | Not configured                                                                                                                                                                                               |
-| 404    | `pass_not_found`                                          | No contract is found for this proof; remote-signaling does not know the purchase, or its payment is not complete; the purchase's binding is missing or is not that contract's; the contract was just deleted |
-| 409    | `pass_revoked`                                            | Refunded or revoked                                                                                                                                                                                          |
-| 409    | `pass_proof_stale`                                        | The iOS proof was signed longer ago than the proof window (24 hours by default)                                                                                                                              |
-| 429    | `rate_limited`                                            | Ten recoveries a minute from one sender, or the contract's ten verification calls of the UTC day; see [Limits](#limits)                                                                                      |
-| 429    | `recover_limited`                                         | Only: the contract's three key reissues of the UTC day are used up; the owner tries again after 00:00 UTC                                                                                                    |
-| 500    | `internal_error`                                          | Unexpected failure, for example a club that could not be re-keyed (below)                                                                                                                                    |
-| 503    | `pass_verification_unavailable`                           | The deployment's `recover` day cap or its unpaid share is used up; remote-signaling failed, timed out, answered malformed or about another product; another rotation replaced the new key before the answer  |
+| Status | Body or code                                              | When                                                                                                                                                                                                                                 |
+| ------ | --------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| 200    | `{v: 1, result: "recovered", applied, ownerToken, owner}` | A new owner key was issued; `ownerToken` is that key, shown only here; `applied` says whether this request also applied the purchase; `owner` is as in `GET /owner`                                                                  |
+| 400    | `invalid_request`                                         | Body shape or content type (413 `too_large` above 34,000 bytes)                                                                                                                                                                      |
+| 400    | `purchase_invalid`                                        | Unreadable iOS payload, or one without a numeric `signedDate`; remote-signaling answers the purchase is invalid; a test purchase on a deployment set to refuse test purchases (nothing written)                                      |
+| 404    | `passes_disabled`                                         | Not configured                                                                                                                                                                                                                       |
+| 404    | `pass_not_found`                                          | No contract is found for this proof; remote-signaling does not know the purchase, or its payment is not complete; the purchase's binding is missing or is not that contract's; the contract was just deleted                         |
+| 409    | `pass_revoked`                                            | Refunded or revoked                                                                                                                                                                                                                  |
+| 409    | `pass_proof_stale`                                        | The iOS proof was signed longer ago than the proof window (24 hours by default)                                                                                                                                                      |
+| 429    | `rate_limited`                                            | Ten recoveries a minute from one sender, or the contract's ten verification calls of the UTC day; see [Limits](#limits)                                                                                                              |
+| 429    | `recover_limited`                                         | Only: the contract's three key reissues of the UTC day are used up; the owner tries again after 00:00 UTC                                                                                                                            |
+| 500    | `internal_error`                                          | Unexpected failure, for example a club that could not be re-keyed (below)                                                                                                                                                            |
+| 503    | `pass_verification_unavailable`                           | The deployment's `recover` day cap or its unpaid share is used up; remote-signaling failed, timed out, answered malformed or about another product; another rotation replaced the new key before the answer, or reached a club first |
 
 `recover` never answers 401: the caller has no key, and the app must not treat any
 answer here as its stored key being refused.
@@ -408,7 +408,7 @@ The order that matters to an operator:
 2. The configuration (404 `passes_disabled`), then the body.
 3. For iOS, the payload's `signedDate`: missing or not a number is 400
    `purchase_invalid`; older than the proof window is 409 `pass_proof_stale`.
-   Neither is counted anywhere.
+   Neither is counted in the registry.
 4. The contract, as above.
 5. The registry counts, in one transaction, in this order: the contract's reissues of
    the UTC day (429 `recover_limited`), its verification calls of the UTC day (429
@@ -422,23 +422,35 @@ The order that matters to an operator:
    purchase is 404 and nothing is stored. The purchase's binding must equal the
    contract's, otherwise 404.
 7. One transaction: the contract is read again (404 if it is gone), the reissues of
-   the day are checked again, the purchase is applied when needed, the registry's
+   the day are checked again, the purchase is applied when needed (a purchase
+   already applied records remote-signaling's answer, whether the store reports it
+   acknowledged and the time it was verified, as `activate` does), the registry's
    owner key hash is replaced and one reissue is counted. The reissue counter is
    committed together with the key rotation, so a re-key that fails afterwards has
    still used one of the three daily reissues.
-8. Each ready club is re-keyed, as the operator rotation does. When an iOS proof was
-   already applied to the contract and carries another transaction id than the one
-   stored, the pass is marked `transaction_differs` once before this step.
-9. If another rotation replaced the key meanwhile, the answer is 503 and the key
-   issued here is never shown; otherwise 200.
+8. Each ready club is re-keyed at once, as the operator rotation does. A club that
+   already holds a newer credential version, because another rotation won, refuses
+   the one issued here; the answer is then 503.
+9. When an iOS proof was already applied to the contract and carries another
+   transaction id than the one stored, the pass is marked `transaction_differs` once.
+   This does not change the answer. A recovery that stopped at step 8 writes no
+   mark; the next recovery or `activate` with that proof does.
+10. The contract is read last. If it is gone, or another rotation replaced the key
+    meanwhile, the answer is 503 and the key issued here is never shown; otherwise 200.
 
 Only step 7 counts a reissue: a 400, 404, 409 or 503 answer before it leaves the
 three reissues of the day as they were. The old owner key stops working at step 7,
 and the holder's member key in each club when that club is re-keyed.
 
+Every successful recovery replaces the key, as two operator rotations in a row do.
+When two recoveries of one contract are in flight, the one whose rotation commits
+last holds the contract's key, and the other's 200 carried a key that has since been
+replaced; the app does not send proofs in parallel.
+
 A stop in the middle: when a club cannot be re-keyed in step 8, the new key and its
 reissue are already committed, some clubs are re-keyed, the answer is 500
-`internal_error`, and the new key is never shown. The old owner key is already dead.
+`internal_error` (503 when another rotation has replaced the key by then), and the
+new key is never shown. The old owner key is already dead.
 In a club not yet re-keyed, the holder's old member key dies at that club's next
 forwarded request, because every forward carries the registry's current credential
 version. The app offers to try again and, on the owner's action, sends the same proof

@@ -292,7 +292,8 @@ Managed hosting also keeps, per pass purchase, a purchase hash, the contract
 it extended, platform, test or production, product, times, interval, whether
 the store reports it acknowledged, state, re-check bookkeeping, a sealed
 store reference and a keyed hash of a Google order id; per contract, one
-binding value and its attempt counts by UTC hour and day; and operator marks
+binding value, its attempt counts by UTC hour and day, and its counts of key
+recoveries and key reissues by UTC day; and operator marks
 on passes and contracts. Never a receipt, a purchase token or order id in
 clear, an e-mail address or a device id.
 

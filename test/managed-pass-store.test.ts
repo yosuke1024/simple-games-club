@@ -11,6 +11,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { loadConfig } from '../src/config.js';
 import { openDatabase, type NodeDatabase } from '../src/db/database.js';
 import type { SqlDriver } from '../src/db/driver.js';
+import { unauthorized } from '../src/http/errors.js';
 import type { ApiRequest } from '../src/http/api.js';
 import { createManagedApi } from '../src/managed/api.js';
 import { createNodeManaged, nodeAtomic } from '../src/managed/node.js';
@@ -2619,6 +2620,21 @@ describe('the recover counters block', () => {
     ]);
   });
 
+  it('counts a contract whose only applied pass is a test purchase as unpaid', () => {
+    const reg = registry();
+    const owner = addOwner(reg);
+    apply(
+      reg,
+      owner,
+      android(TOKEN, bindingOf(owner), { environment: 'test' }),
+      '2026-02-01T00:00:00Z',
+    );
+    fill(reg, unpaid(), 30);
+    const before = counters(reg.driver);
+    expect(take(reg, owner.id)).toEqual({ kind: 'limited', code: 'pass_verification_unavailable' });
+    expect(counters(reg.driver)).toEqual(before);
+  });
+
   it('leaves the unpaid share to contracts without an applied production pass', () => {
     const reg = registry();
     const owner = addOwner(reg);
@@ -2951,15 +2967,25 @@ describe('the recover route on a registry file', () => {
       [TOKEN]: bindings.get(x.id)!,
       [TOKEN_2]: bindings.get(y.id)!,
     };
-    app.stub.respond((call) => ok(call, { binding: byToken[call.proof?.purchaseToken ?? ''] }));
+    // Only the first recovery's answer waits, so the second one's reissue is counted in the new
+    // day before the first one's block runs.
+    let open = (): void => {};
+    const gate = new Promise<void>((resolve) => {
+      open = resolve;
+    });
+    app.stub.respond(async (call) => {
+      const token = call.proof?.purchaseToken ?? '';
+      if (token === TOKEN) await gate;
+      return ok(call, { binding: byToken[token] });
+    });
     app.now = new Date('2026-09-09T23:59:59.000Z');
-    app.stub.hold();
     const before = app.stub.calls.length;
     const late = recover(TOKEN);
     await app.stub.waitForCalls(before + 1);
     app.now = new Date('2026-09-10T00:00:01.000Z');
-    app.stub.release();
     expect((await recover(TOKEN_2)).status).toBe(200);
+    expect(reissues(y.id, '2026-09-10')).toBe(1);
+    open();
     expect((await late).status).toBe(200);
     expect(reissues(x.id, '2026-09-09')).toBe(1);
     expect(reissues(x.id, '2026-09-10')).toBe(0);
@@ -3035,6 +3061,218 @@ describe('the recover route on a registry file', () => {
     expect(reply.status).toBe(200);
     const printed = JSON.stringify(consoleSpies.map((spy) => spy.mock.calls));
     for (const secret of [String(reply.json.ownerToken), TOKEN]) {
+      expect(printed).not.toContain(secret);
+    }
+  });
+  /** A contract holding an applied iOS purchase of `OTID`, with transaction `TID`. */
+  async function iosOwner(): Promise<{ id: string; token: string; binding: string }> {
+    serial += 1;
+    const created = await app.call('POST', '/admin/owners', {
+      token: MANAGED_ADMIN_KEY,
+      body: { reference: `recover_owner_${serial}`, plan: 'trial', validUntil: null },
+    });
+    expect(created.status).toBe(201);
+    const who = { id: String(created.json.owner.id), token: String(created.json.ownerToken) };
+    const binding = String((await app.call('GET', '/passes', { token: who.token })).json.binding);
+    app.stub.respond((call) => ok(call, {}));
+    const applied = await app.call('POST', '/passes/activate', {
+      token: who.token,
+      body: {
+        platform: 'ios',
+        signedTransaction: appleProof({ otid: OTID, tid: TID, appAccountToken: binding }),
+      },
+      ip: ip(),
+    });
+    expect(applied.json.result).toBe('applied');
+    return { ...who, binding };
+  }
+
+  const iosRecover = (binding: string, tid: string) =>
+    app.call('POST', '/passes/recover', {
+      body: {
+        platform: 'ios',
+        signedTransaction: appleProof({
+          otid: OTID,
+          tid,
+          appAccountToken: binding,
+          signedDate: app.now.getTime(),
+        }),
+      },
+      ip: ip(),
+    });
+  const marks = () => app.driver.all('SELECT kind FROM managed_pass_marks');
+  const OTHER_TID = '2000000000000009';
+
+  it('answers 503 when another rotation reached a club before the re-key of it', async () => {
+    const who = await paidOwner();
+    await newClub(who, 'recover-club-1');
+    const second = await newClub(who, 'recover-club-2');
+    let reached = (): void => {};
+    const reachedRekey = new Promise<void>((resolve) => {
+      reached = resolve;
+    });
+    let resume = (): void => {};
+    const resumed = new Promise<void>((resolve) => {
+      resume = resolve;
+    });
+    tenants.rekeys = 0;
+    tenants.onRekey = async (n) => {
+      if (n !== 1) return;
+      reached();
+      await resumed;
+    };
+    const recovering = recover();
+    await reachedRekey;
+    const rotating = app.call('POST', `/admin/owners/${who.id}/rotate-token`, {
+      token: MANAGED_ADMIN_KEY,
+    });
+    // Any forwarded request brings the second club to the operator's newer version, so it
+    // refuses the version this recovery issued.
+    expect(
+      (await app.call('GET', `/clubs/${second.id}/api/v1/club`, { token: second.memberToken }))
+        .status,
+    ).toBe(401);
+    resume();
+    const reply = await recovering;
+    expect(reply.status).toBe(503);
+    expect(reply.json.error.code).toBe('pass_verification_unavailable');
+    expect(reply.json.ownerToken).toBeUndefined();
+    const rotated = await rotating;
+    expect(rotated.status).toBe(200);
+    expect(
+      (await app.call('GET', '/owner', { token: String(rotated.json.ownerToken) })).status,
+    ).toBe(200);
+    expect(reissues(who.id)).toBe(1);
+  });
+
+  it('answers 503 when the operator rotates the key while the transaction is compared', async () => {
+    const who = await iosOwner();
+    const club = await newClub(who, 'recover-club-1');
+    let rotating: Promise<{ status: number; json: Reply['json'] }> | null = null;
+    // The counters' block, the reissue block, then the comparison's block.
+    app.beforeBlocks = [
+      null,
+      null,
+      () => {
+        rotating = app.call('POST', `/admin/owners/${who.id}/rotate-token`, {
+          token: MANAGED_ADMIN_KEY,
+        });
+      },
+    ];
+    const reply = await iosRecover(who.binding, OTHER_TID);
+    expect(app.beforeBlocks).toEqual([]);
+    expect(reply.status).toBe(503);
+    expect(reply.json.error.code).toBe('pass_verification_unavailable');
+    expect(reply.json.ownerToken).toBeUndefined();
+    const rotated = await rotating!;
+    expect(rotated.status).toBe(200);
+    const connected = await app.call('POST', `/clubs/${club.id}/connect`, {
+      token: String(rotated.json.ownerToken),
+      body: {},
+    });
+    expect(connected.status).toBe(200);
+    expect(reissues(who.id)).toBe(1);
+  });
+
+  it('answers 200 without a mark when a refund lands while the transaction is compared', async () => {
+    const who = await iosOwner();
+    const id = candidateId('ios', 'production', PRODUCT, OTID);
+    app.beforeBlocks = [
+      null,
+      null,
+      () => app.block(() => revokeBody(app.deps, id, null, new Date(app.now))),
+    ];
+    const reply = await iosRecover(who.binding, OTHER_TID);
+    expect(app.beforeBlocks).toEqual([]);
+    expect(reply.status).toBe(200);
+    expect(reply.json.applied).toBe(false);
+    expect(marks()).toEqual([]);
+    expect((await app.call('GET', '/owner', { token: String(reply.json.ownerToken) })).status).toBe(
+      200,
+    );
+  });
+
+  it('marks nothing when the reissues run out before the block, for another transaction', async () => {
+    const who = await iosOwner();
+    app.beforeBlocks = [
+      null,
+      () =>
+        app.driver.run(
+          `INSERT OR REPLACE INTO managed_pass_counters VALUES ('recover-reissues', ?, '2026-09-09', 3)`,
+          who.id,
+        ),
+    ];
+    const reply = await iosRecover(who.binding, OTHER_TID);
+    expect(app.beforeBlocks).toEqual([]);
+    expect(reply.status).toBe(429);
+    expect(reply.json.error.code).toBe('recover_limited');
+    expect(marks()).toEqual([]);
+    expect((await app.call('GET', '/owner', { token: who.token })).status).toBe(200);
+  });
+
+  it('answers 500, never 401, when a club refuses the re-key while the key is still the contract’s', async () => {
+    const who = await paidOwner();
+    await newClub(who, 'recover-club-1');
+    tenants.onRekey = async () => {
+      throw unauthorized('the owner credential has been replaced');
+    };
+    const reply = await recover();
+    expect(reply.status).toBe(500);
+    expect(reply.json).toEqual({ error: { code: 'internal_error', message: 'internal error' } });
+    expect(reissues(who.id)).toBe(1);
+  });
+
+  it('leaves the store’s last answer on the pass when the block refuses the recovery', async () => {
+    const who = await paidOwner();
+    const id = candidateId('android', 'production', PRODUCT, TOKEN);
+    const stored = app.deps.ledger.pass(id);
+    expect(stored).toMatchObject({ acknowledged: false });
+    const binding = String((await app.call('GET', '/passes', { token: who.token })).json.binding);
+    app.stub.respond((call) => ok(call, { binding, acknowledged: true }));
+    app.now = new Date(app.now.getTime() + 3_600_000);
+    app.beforeBlocks = [
+      null,
+      () =>
+        app.driver.run(
+          `INSERT OR REPLACE INTO managed_pass_counters VALUES ('recover-reissues', ?, '2026-09-09', 3)`,
+          who.id,
+        ),
+    ];
+    const reply = await recover();
+    expect(reply.status).toBe(429);
+    expect(reply.json.error.code).toBe('recover_limited');
+    expect(app.deps.ledger.pass(id)).toEqual(stored);
+  });
+
+  it('never prints an iOS proof, its binding, its transactions or the new key', async () => {
+    const info = vi.spyOn(console, 'info').mockImplementation(() => undefined);
+    const who = await iosOwner();
+    const signed = (tid: string) =>
+      appleProof({ otid: OTID, tid, appAccountToken: who.binding, signedDate: app.now.getTime() });
+    const send = (tid: string) =>
+      app.call('POST', '/passes/recover', {
+        body: { platform: 'ios', signedTransaction: signed(tid) },
+        ip: ip(),
+      });
+    app.stub.respond((call) => ok(call, {}));
+    const reply = await send(OTHER_TID);
+    expect(reply.status).toBe(200);
+    app.stub.respond((call) => ok(call, { impossibleProductId: 'other_product' }));
+    expect((await send(OTHER_TID)).status).toBe(503);
+    app.stub.respond(() => ({ status: 401, body: { error: 'credential' } }));
+    expect((await send(OTHER_TID)).status).toBe(503);
+    const printed = JSON.stringify([...consoleSpies, info].map((spy) => spy.mock.calls));
+    expect(printed).toContain('pass verification refused: credential');
+    for (const secret of [
+      signed(TID),
+      signed(OTHER_TID),
+      who.binding,
+      who.binding.toLowerCase(),
+      OTID,
+      TID,
+      OTHER_TID,
+      String(reply.json.ownerToken),
+    ]) {
       expect(printed).not.toContain(secret);
     }
   });

@@ -200,9 +200,10 @@ export function createManagedApi(options: {
 
   /**
    * A new owner key, shared by the operator's rotation and a recovery with a purchase. `rotate`
-   * replaces the registry's key hash (the old owner key dies there and then) and names the new
-   * key; each ready club then learns the new credential version, so the holder's old member key
-   * dies too. A club the loop does not reach applies the version at its next forwarded request.
+   * names the new key and returns the rotated owner row; it replaces the registry's key hash (the
+   * old owner key dies there and then) only for a caller that has not already done so. Each
+   * ready club then learns the new credential version, so the holder's old member key dies too.
+   * A club the loop does not reach applies the version at its next forwarded request.
    * `replaced` is true when another rotation won while the clubs were being re-keyed: the key
    * issued here no longer works and must not be shown.
    */
