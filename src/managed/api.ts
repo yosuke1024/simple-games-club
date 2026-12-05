@@ -39,6 +39,9 @@ import {
   planOf,
   type ManagedPlanId,
 } from './plans.js';
+import type { PassSettings } from './pass.js';
+import type { PassLedger } from './passLedger.js';
+import type { PassFetch } from './passVerifier.js';
 import { ManagedStore, type ManagedClub, type ManagedOwner } from './store.js';
 import { managedMemberToken, type ManagedTransport } from './tenant.js';
 
@@ -137,6 +140,8 @@ export function createManagedApi(options: {
   store: ManagedStore;
   config: ManagedConfig;
   transport: ManagedTransport;
+  /** The pass ledger, its settings and the verifier transport; absent where nothing built them. */
+  passes?: { ledger: PassLedger; settings: PassSettings; verifier: PassFetch | null } | null;
 }): ManagedApi {
   const { store, config, transport } = options;
   const ownerLimiter = new RateLimiter(60, 60_000);

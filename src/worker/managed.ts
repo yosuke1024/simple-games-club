@@ -3,6 +3,9 @@ import { DurableObject } from 'cloudflare:workers';
 import { migrate } from '../db/driver.js';
 import type { ApiRequest, ApiResponse } from '../http/api.js';
 import { createManagedApi, managedConfigFrom, type ManagedApi } from '../managed/api.js';
+import { passSettingsFrom } from '../managed/pass.js';
+import { PassLedger } from '../managed/passLedger.js';
+import type { PassFetch } from '../managed/passVerifier.js';
 import { ManagedStore } from '../managed/store.js';
 import {
   ManagedTenant,
@@ -96,9 +99,38 @@ export class ManagedDirectoryObject extends DurableObject<Env> {
     db.exec('PRAGMA foreign_keys = ON');
     const namespace = env.MANAGED_CLUB;
     const tenant = (id: string) => namespace.get(namespace.idFromName(id));
+    // After the store: its legacy migration renames `managed_owners`, which the pass tables reference.
+    const store = new ManagedStore(db);
+    // `sql.exec` cannot run BEGIN or SAVEPOINT; the storage API's own synchronous transaction can.
+    // It accepts an async closure and would commit only what ran before the first `await`, and it
+    // nests as a savepoint where Node's BEGIN refuses; both are refused here, inside the closure so
+    // the throw rolls the block back, to keep the two runtimes alike.
+    let open = false;
+    const ledger = new PassLedger(db, (fn) => {
+      if (open) throw new Error('atomic blocks must not nest');
+      open = true;
+      try {
+        return ctx.storage.transactionSync(() => {
+          const result = fn();
+          if (result instanceof Promise) throw new Error('atomic block must be synchronous');
+          return result;
+        });
+      } finally {
+        open = false;
+      }
+    });
+    const binding = env.PASS_VERIFIER;
+    const settings = passSettingsFrom(env, config, binding !== undefined);
+    const verifier: PassFetch | null =
+      binding !== undefined
+        ? (url, init) => binding.fetch(url, init)
+        : settings.url !== null
+          ? (url, init) => globalThis.fetch(url, init)
+          : null;
     this.api = createManagedApi({
-      store: new ManagedStore(db),
+      store,
       config,
+      passes: { ledger, settings, verifier },
       transport: {
         initialize: async (input) => tenant(input.club.id).initialize(input),
         connect: async (id, credential) => tenant(id).connectOwner(credential),

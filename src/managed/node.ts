@@ -3,9 +3,37 @@ import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import type { Config } from '../config.js';
 import { openDatabase, type NodeDatabase } from '../db/database.js';
+import type { SqlDriver } from '../db/driver.js';
 import { createManagedApi, type ManagedApi } from './api.js';
+import { passSettingsFrom } from './pass.js';
+import { PassLedger, type Atomic } from './passLedger.js';
+import type { PassFetch } from './passVerifier.js';
 import { ManagedStore } from './store.js';
 import { ManagedTenant } from './tenant.js';
+
+/**
+ * One registry connection and one JavaScript thread: with no `await` inside the block, nothing
+ * else can run on the connection between `BEGIN` and `COMMIT`. `COMMIT` sits inside the `try`,
+ * so a failed commit is rolled back too and the connection never stays inside a transaction.
+ */
+export const nodeAtomic =
+  (driver: SqlDriver): Atomic =>
+  (fn) => {
+    driver.exec('BEGIN IMMEDIATE');
+    try {
+      const result = fn();
+      if (result instanceof Promise) throw new Error('atomic block must be synchronous');
+      driver.exec('COMMIT');
+      return result;
+    } catch (error) {
+      try {
+        driver.exec('ROLLBACK');
+      } catch {
+        // SQLite may already have rolled back; the original error is the one that matters.
+      }
+      throw error;
+    }
+  };
 
 export function createNodeManaged(config: Config): { api: ManagedApi; close(): void } | null {
   const managed = config.managedHosting;
@@ -25,9 +53,16 @@ export function createNodeManaged(config: Config): { api: ManagedApi; close(): v
     }
     return value.tenant;
   };
+  // After the store: its legacy migration renames `managed_owners`, which the pass tables reference.
+  const store = new ManagedStore(registry.driver);
+  const ledger = new PassLedger(registry.driver, nodeAtomic(registry.driver));
+  const settings = passSettingsFrom(config.passEnv ?? {}, managed, false);
+  const verifier: PassFetch | null =
+    settings.url === null ? null : (url, init) => globalThis.fetch(url, init);
   const api = createManagedApi({
-    store: new ManagedStore(registry.driver),
+    store,
     config: managed,
+    passes: { ledger, settings, verifier },
     transport: {
       initialize: async (input) => tenant(input.club.id).initialize(input),
       connect: async (id, credential) => tenant(id).connect(credential),

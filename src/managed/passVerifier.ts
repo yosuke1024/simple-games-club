@@ -232,7 +232,9 @@ export async function callVerifier(
     });
     const bytes = await readLimited(response.body, PASS_ANSWER_BYTES);
     if (bytes === null) return { kind: 'transport' };
-    const value: unknown = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
+    const value: unknown = JSON.parse(
+      new TextDecoder('utf-8', { fatal: true, ignoreBOM: false }).decode(bytes),
+    );
     if (!isObject(value)) return { kind: 'transport' };
     if (response.status === 200) {
       if (typeof value.productId === 'string' && value.productId !== expected.productId) {
