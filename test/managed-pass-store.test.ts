@@ -1861,6 +1861,157 @@ describe('the activate route on a registry file', () => {
     expect(reply.json.error.code).toBe('pass_revoked');
   });
 
+  /**
+   * Two sends of one iOS purchase that overlap: `late` arrives first and is held at the service,
+   * so it passes the light path while no row exists; `early` is then sent and applied whole.
+   * `late` goes on once `resume` is called.
+   */
+  async function iosRace(who: { token: string; binding: string }, early: string, late: string) {
+    let resume = (): void => {};
+    const held = new Promise<void>((resolve) => {
+      resume = resolve;
+    });
+    let seen = 0;
+    app.stub.respond(async (call) => {
+      seen += 1;
+      if (seen === 1) await held;
+      return ok(call, { binding: who.binding });
+    });
+    const before = app.stub.calls.length;
+    const lateReply = send(who, iosProof(who.binding, late));
+    await app.stub.waitForCalls(before + 1);
+    const earlyReply = await send(who, iosProof(who.binding, early));
+    expect(earlyReply.status).toBe(200);
+    expect(earlyReply.json.result).toBe('applied');
+    expect(app.stub.calls).toHaveLength(before + 2);
+    return {
+      finish: async () => {
+        resume();
+        return lateReply;
+      },
+    };
+  }
+  const marks = () =>
+    app.driver.all('SELECT kind, pass_id, owner_id FROM managed_pass_marks ORDER BY seq');
+
+  it('marks another transaction of an iOS purchase applied while the send was being verified', async () => {
+    const who = await routeOwner();
+    const race = await iosRace(who, TID, '2000000000000003');
+    const late = await race.finish();
+    expect(late.status).toBe(200);
+    expect(late.json.result).toBe('already-applied');
+    expect(marks()).toEqual([{ kind: 'transaction_differs', pass_id: iosId, owner_id: null }]);
+    expect(passCount()).toBe(1);
+    // The time is what the first send set: the second added none.
+    expect((await ownerOf(who)).validUntil).toBe('2027-09-09T09:00:00.000Z');
+    // The same transaction sent once more, after the row exists: still one mark.
+    expect((await send(who, iosProof(who.binding, '2000000000000003'))).json.result).toBe(
+      'already-applied',
+    );
+    expect(marks()).toHaveLength(1);
+    expect(app.stub.calls).toHaveLength(2);
+  });
+
+  it('marks nothing when both overlapping sends carry the same transaction', async () => {
+    const who = await routeOwner();
+    const race = await iosRace(who, TID, TID);
+    const late = await race.finish();
+    expect(late.status).toBe(200);
+    expect(late.json.result).toBe('already-applied');
+    expect(marks()).toEqual([]);
+    expect((await ownerOf(who)).validUntil).toBe('2027-09-09T09:00:00.000Z');
+  });
+
+  it('marks nothing and logs the fixed line when the stored reference of the race does not open', async () => {
+    const printed = vi.mocked(console.error);
+    const who = await routeOwner();
+    const race = await iosRace(who, TID, '2000000000000003');
+    app.driver.run(
+      'UPDATE managed_passes SET reference_sealed = ? WHERE id = ?',
+      'AAAA.BBBB',
+      iosId,
+    );
+    const late = await race.finish();
+    expect(late.status).toBe(200);
+    expect(late.json.result).toBe('already-applied');
+    expect(marks()).toEqual([]);
+    expect(printed.mock.calls.map((args) => args.map(String).join(' '))).toEqual([
+      'pass reference could not be opened',
+    ]);
+  });
+
+  it('answers a key replaced while the race’s stored reference is opened as the light path does', async () => {
+    const who = await routeOwner();
+    const race = await iosRace(who, TID, '2000000000000003');
+    // The apply block, then — after the reference was opened — the comparison's block.
+    app.beforeBlocks = [null, () => app.deps.store.rotateOwnerToken(who.id, 'f'.repeat(64))];
+    const late = await race.finish();
+    expect(app.beforeBlocks).toEqual([]);
+    expect(late.status).toBe(401);
+    expect(late.json).toEqual({
+      error: { code: 'unauthorized', message: 'the owner access key has been replaced' },
+    });
+    // As on the light path, the comparison's block ran before the key was read again.
+    expect(marks()).toEqual([{ kind: 'transaction_differs', pass_id: iosId, owner_id: null }]);
+  });
+
+  it('opens no block after applying a new iOS purchase, so a key replaced then is not consulted', async () => {
+    const who = await routeOwner();
+    answer({ binding: who.binding });
+    // The counters, the apply; a third block would be a comparison nothing asked for.
+    const rotate = () => app.deps.store.rotateOwnerToken(who.id, 'f'.repeat(64));
+    app.beforeBlocks = [null, null, rotate];
+    const reply = await send(who, iosProof(who.binding));
+    expect(reply.status).toBe(200);
+    expect(reply.json.result).toBe('applied');
+    expect(app.beforeBlocks).toEqual([rotate]);
+    app.beforeBlocks = [];
+  });
+
+  it.each([
+    ['marks only the racing pass', '2000000000000003'],
+    ['marks nothing', TID],
+  ])('%s when the contract holds another iOS pass and the race carries %s', async (_, late) => {
+    const otherOtid = '2000000000000011';
+    const who = await routeOwner();
+    answer({ binding: who.binding });
+    const earlier = await send(who, {
+      platform: 'ios',
+      signedTransaction: appleProof({
+        otid: otherOtid,
+        tid: '2000000000000012',
+        appAccountToken: who.binding,
+      }),
+    });
+    expect(earlier.json.result).toBe('applied');
+    const race = await iosRace(who, TID, late);
+    const reply = await race.finish();
+    expect(reply.status).toBe(200);
+    expect(reply.json.result).toBe('already-applied');
+    expect(passCount()).toBe(2);
+    // The mark, if any, is on the pass whose proof differs; the earlier pass has none.
+    expect(app.driver.all('SELECT kind, pass_id FROM managed_pass_marks ORDER BY seq')).toEqual(
+      late === TID ? [] : [{ kind: 'transaction_differs', pass_id: iosId }],
+    );
+  });
+
+  it('still answers already-applied when a refund revokes the pass while the race compares', async () => {
+    const who = await routeOwner();
+    const race = await iosRace(who, TID, '2000000000000003');
+    // The apply block, then the refund just before the comparison's block.
+    app.beforeBlocks = [
+      null,
+      () => app.block(() => revokeBody(app.deps, iosId, null, new Date(app.now))),
+    ];
+    const late = await race.finish();
+    expect(app.beforeBlocks).toEqual([]);
+    // The store said purchased and the apply block said already applied; the refund came after.
+    expect(late.status).toBe(200);
+    expect(late.json.result).toBe('already-applied');
+    expect(marks()).toEqual([]);
+    expect(await passRows(who)).toEqual([expect.objectContaining({ state: 'revoked' })]);
+  });
+
   it('answers 401 for a contract deleted just before the apply block, and applies nothing', async () => {
     const who = await routeOwner();
     answer({ binding: who.binding });

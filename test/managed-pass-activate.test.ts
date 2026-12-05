@@ -410,6 +410,42 @@ describe('POST /passes/activate applies a purchase', () => {
     expect((await passes(who)).json.passes).toHaveLength(1);
   });
 
+  it('marks another iOS transaction that arrived while the first was being verified', async () => {
+    await start();
+    const who = await owner();
+    const binding = await bindingOf(who);
+    // The first call to reach the service waits until the second send has been applied.
+    let resume = (): void => {};
+    const held = new Promise<void>((resolve) => {
+      resume = resolve;
+    });
+    let seen = 0;
+    stub.respond(async (call) => {
+      seen += 1;
+      if (seen === 1) await held;
+      return ok(call, { binding });
+    });
+    const late = activate(who, ios(OTID, TID_2, { binding }));
+    await stub.waitForCalls(1);
+    const early = await activate(who, ios(OTID, TID, { binding }));
+    expect(early.status).toBe(200);
+    expect(early.json.result).toBe('applied');
+    const until = (await ownerOf(who)).validUntil;
+    resume();
+    const reply = await late;
+    expect(reply.status).toBe(200);
+    expect(reply.json.result).toBe('already-applied');
+    expect((await ownerOf(who)).validUntil).toBe(until);
+    const [pass] = (await passes(who)).json.passes;
+    const record = await server.api(`${ROOT}/admin/passes/${pass.id}`, {
+      token: MANAGED_ADMIN_KEY,
+    });
+    expect(record.status).toBe(200);
+    expect(record.json.marks.map((mark: { kind: string }) => mark.kind)).toEqual([
+      'transaction_differs',
+    ]);
+  });
+
   it('answers an applied Android test purchase from the ledger, here and elsewhere', async () => {
     await start({ testPurchases: 'accept' });
     const x = await owner();

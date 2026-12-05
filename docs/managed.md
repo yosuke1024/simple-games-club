@@ -356,11 +356,13 @@ counting an attempt: an Android purchase already applied to this contract
 (`already-applied`), applied to another contract or kept from a deleted one
 (`pass_bound_elsewhere`, `appliedElsewhere: true`), or revoked (`pass_revoked`). An
 iOS purchase is answered from the ledger only when its row is this contract's own
-(`already-applied` or `pass_revoked`); when such a proof carries another transaction
-id than the one stored, the pass is marked `transaction_differs` once. `preconsume`
-always asks remote-signaling, except for a revoked purchase. A refund reported by
-remote-signaling is applied (see [The refund rule](#the-refund-rule)) and answered
-409 `pass_revoked` before any binding is compared, whoever sent it.
+(`already-applied` or `pass_revoked`). When an iOS proof of a pass applied to this
+contract carries another transaction id than the one stored, the pass is marked
+`transaction_differs` once, whether the proof was answered from the ledger or the
+row appeared while it was being verified. `preconsume` always asks remote-signaling,
+except for a revoked purchase. A refund reported by remote-signaling is applied (see
+[The refund rule](#the-refund-rule)) and answered 409 `pass_revoked` before any
+binding is compared, whoever sent it.
 
 No pass answer is logged with request data. Besides lines naming a malformed pass
 setting, the pass code writes only these fixed error lines:

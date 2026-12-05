@@ -413,7 +413,7 @@ async function lightPath(
   sealingSecret: string,
   products: Readonly<Record<'ios' | 'android', string>>,
 ): Promise<'already-applied' | null> {
-  const { ledger, request } = ctx;
+  const { ledger } = ctx;
   if (proof.platform === 'android') {
     const rows = (['production', 'test'] as const)
       .map((environment) =>
@@ -436,19 +436,41 @@ async function lightPath(
   const row = ledger.pass(id);
   if (row === null || row.ownerId !== owner.id) return null;
   if (row.state === 'revoked') throw passRevoked();
+  const result = await compareTransaction(
+    ctx,
+    owner.id,
+    row,
+    proof.apple.transactionId,
+    sealingSecret,
+  );
+  if (result === 'changed') return null;
+  ctx.ownerAfterAwait(owner.id);
+  return 'already-applied';
+}
+
+/**
+ * Compares an iOS proof's transaction with the one stored for its pass, which is opened outside
+ * the block (sealing is asynchronous), and marks another id. Used both when the row was there on
+ * arrival and when it appeared while the request was being verified, so whether the operator
+ * hears of a second transaction does not depend on which of two requests came first.
+ */
+async function compareTransaction(
+  ctx: PassContext,
+  ownerId: string,
+  row: PassRow,
+  transactionId: string,
+  sealingSecret: string,
+): Promise<'changed' | 'already-applied'> {
   let reference: string | null = null;
   try {
     if (row.referenceSealed === null) throw new Error('no sealed reference');
-    reference = await openReference(row.referenceSealed, id, sealingSecret);
+    reference = await openReference(row.referenceSealed, row.id, sealingSecret);
   } catch {
     console.error('pass reference could not be opened');
   }
-  const result = ctx.atomic(() =>
-    lightPathBody(ctx, owner.id, id, reference, proof.apple.transactionId, request.now),
-  );
-  if (result.kind === 'changed') return null;
-  ctx.ownerAfterAwait(owner.id);
-  return 'already-applied';
+  return ctx.atomic(() =>
+    lightPathBody(ctx, ownerId, row.id, reference, transactionId, ctx.request.now),
+  ).kind;
 }
 
 /**
@@ -533,6 +555,23 @@ export async function activatePass(ctx: PassContext): Promise<ApiResponse> {
   const sealed = await sealReference(v.reference, v.id, settings.sealingSecret);
   ctx.ownerAfterAwait(owner.id);
   const applied = ctx.atomic(() => applyBody(ctx, owner.id, v, sealed, order, now));
+  if (applied.kind === 'already-applied' && proof.platform === 'ios') {
+    // Another request applied this purchase while this one was being verified. What the light
+    // path would have compared is compared now; its result does not change the answer, since the
+    // store and the apply block have both spoken.
+    const row = ledger.pass(v.id);
+    // Always there: 'already-applied' was read from this row in the same synchronous step.
+    if (row !== null) {
+      await compareTransaction(
+        ctx,
+        owner.id,
+        row,
+        proof.apple.transactionId,
+        settings.sealingSecret,
+      );
+      ctx.ownerAfterAwait(owner.id);
+    }
+  }
   switch (applied.kind) {
     case 'applied':
     case 'already-applied':
