@@ -24,6 +24,7 @@ import {
   parseProof,
   passBinding,
   refundPlan,
+  type EnabledPassSettings,
   type PassCaps,
   type PassPlatform,
   type PassProof,
@@ -291,6 +292,18 @@ const verificationUnavailable = (): ApiError =>
 const attemptsLimited = (): ApiError =>
   new ApiError(429, 'rate_limited', 'too many verification attempts; try again later');
 
+/**
+ * Passes are on only with valid settings and a way to reach the verification service. Both owner
+ * routes ask this one question, so `GET /passes` never offers a purchase `activate` would refuse.
+ */
+function passesOn(ctx: PassContext): {
+  settings: EnabledPassSettings;
+  verifier: PassFetch;
+} | null {
+  const { settings, verifier } = ctx;
+  return settings.enabled && verifier !== null ? { settings, verifier } : null;
+}
+
 /** Only the passes' own fields: never the sealed reference, the order key, marks or checks. */
 const passItem = (row: PassRow) => ({
   id: row.id,
@@ -309,10 +322,11 @@ const passItem = (row: PassRow) => ({
  * for, so the value the app hands the store and the value the apply block compares are one.
  */
 export function getPasses(ctx: PassContext): ApiResponse {
-  const { ledger, settings, request } = ctx;
+  const { ledger, request } = ctx;
   const owner = ctx.ownerAuth();
   const passes = (): ReturnType<typeof passItem>[] => ledger.passesOf(owner.id).map(passItem);
-  if (!settings.enabled) {
+  const on = passesOn(ctx);
+  if (on === null) {
     return ctx.json(200, {
       v: 1,
       enabled: false,
@@ -324,6 +338,7 @@ export function getPasses(ctx: PassContext): ApiResponse {
       owner: ctx.ownerShape(owner),
     });
   }
+  const { settings } = on;
   let binding = ledger.bindingOf(owner.id);
   if (binding === null) {
     const derived = passBinding(ctx.config.secret, owner.id);
@@ -429,9 +444,11 @@ async function lightPath(
  * applied or any contract data is returned, so a key replaced meanwhile applies nothing.
  */
 export async function activatePass(ctx: PassContext): Promise<ApiResponse> {
-  const { ledger, settings, request, verifier } = ctx;
+  const { ledger, request } = ctx;
   const owner = ctx.ownerAuth();
-  if (!settings.enabled || verifier === null) throw passesDisabled();
+  const on = passesOn(ctx);
+  if (on === null) throw passesDisabled();
+  const { settings, verifier } = on;
   const input = await ctx.readBody(PASS_BODY_BYTES);
   const proof = parseProof(input, { allowPreconsume: true });
   ctx.ownerAfterAwait(owner.id);

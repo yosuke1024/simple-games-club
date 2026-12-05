@@ -157,21 +157,30 @@ export function passSettingsFrom(
   const url = verifierOrigin(vars.CLUB_PASS_VERIFICATION_URL);
   const target = hasBinding ? BOUND_TARGET : url;
   const secret = vars.CLUB_PASS_VERIFICATION_SECRET ?? '';
-  const sealingSecret = vars.CLUB_PASS_SEALING_SECRET ?? '';
+  // Trimmed once and kept trimmed: the sealing and order keys derive from it, so a stray newline
+  // added or dropped later must not change them. The managed keys are read trimmed as well.
+  const sealingSecret = (vars.CLUB_PASS_SEALING_SECRET ?? '').trim();
   const ios = vars.CLUB_PASS_PRODUCT_IOS ?? '';
   const android = vars.CLUB_PASS_PRODUCT_ANDROID ?? '';
   const percentText = vars.CLUB_PASS_CAP_PERCENT;
   const percentValid = percentText === undefined || CAP_PERCENT.test(percentText);
-  // The managed keys are read trimmed, so a copy of one with a stray newline is still the same key.
-  const sealingCore = sealingSecret.trim();
+  // The verification secret is sent to another service on every call.
+  const secretShared =
+    SECRET.test(secret) && (secret === managed.secret || secret === managed.adminKey);
+  if (secretShared) {
+    console.error(
+      'pass setting CLUB_PASS_VERIFICATION_SECRET repeats a managed key; passes disabled',
+    );
+  }
   const enabled =
     target !== null &&
     SECRET.test(secret) &&
+    !secretShared &&
     sealingSecret.length >= 32 &&
     // A shared value would let one leaked secret open what the other protects.
-    sealingCore !== managed.secret &&
-    sealingCore !== managed.adminKey &&
-    sealingCore !== secret &&
+    sealingSecret !== managed.secret &&
+    sealingSecret !== managed.adminKey &&
+    sealingSecret !== secret &&
     PRODUCT.test(ios) &&
     PRODUCT.test(android) &&
     percentValid;

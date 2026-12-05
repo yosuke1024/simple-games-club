@@ -1197,7 +1197,7 @@ interface RouteApp {
   /** While set, a `run` statement it matches throws, as a failed write would. */
   failRuns: RegExp | null;
   /** The settings the API reads on each request; a test may replace them, as a redeploy would. */
-  passes: { settings: PassSettings };
+  passes: { settings: PassSettings; verifier: PassFetch | null };
   /**
    * One entry per block the routes open from now on, in order: a function runs just before that
    * block, outside any transaction — the moment between a route's last await and its block.
@@ -1400,6 +1400,34 @@ describe('the activate route on a registry file', () => {
     ]);
     expect(await passRows(who)).toHaveLength(1);
     expect((await ownerOf(who)).validUntil).toBe('2027-09-09T09:00:00.000Z');
+  });
+
+  it('turns both routes off alike when settings are valid but no verifier was built', async () => {
+    const created = await app.call('POST', '/admin/owners', {
+      token: MANAGED_ADMIN_KEY,
+      body: { reference: 'route_owner_no_verifier', plan: 'trial', validUntil: null },
+    });
+    expect(created.status).toBe(201);
+    const token = String(created.json.ownerToken);
+    const id = String(created.json.owner.id);
+    expect(app.passes.settings.enabled).toBe(true);
+    app.passes.verifier = null;
+    const listed = await app.call('GET', '/passes', { token });
+    expect(listed.status).toBe(200);
+    expect(listed.json).toMatchObject({
+      enabled: false,
+      sales: null,
+      purchasable: false,
+      products: null,
+      binding: null,
+      passes: [],
+    });
+    expect(app.deps.ledger.bindingOf(id)).toBeNull();
+    const refused = await send({ token }, androidProof(TOKEN));
+    expect(refused.status).toBe(404);
+    expect(refused.json.error.code).toBe('passes_disabled');
+    expect(app.deps.ledger.bindingOf(id)).toBeNull();
+    expect(await passRows({ token })).toEqual([]);
   });
 
   it('stacks two purchases sent at once on one contract', async () => {

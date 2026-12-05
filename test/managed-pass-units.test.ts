@@ -882,6 +882,44 @@ describe('settings', () => {
     expect(passSettingsFrom({}, MANAGED, false)).toEqual({ enabled: false, url: null });
   });
 
+  it('keeps the sealing secret trimmed, so whitespace around it changes no key', async () => {
+    const core = VARS.CLUB_PASS_SEALING_SECRET ?? '';
+    const plain = enabledSettings().sealingSecret;
+    const padded = enabledSettings({ CLUB_PASS_SEALING_SECRET: ` ${core}\n` }).sealingSecret;
+    expect(padded).toBe(core);
+    expect(plain).toBe(core);
+    const order = 'GPA.0000-0000-0000-00001';
+    expect(orderKey(padded, order)).toBe(orderKey(plain, order));
+    const sealed = await sealReference(TOKEN, ID_ANDROID_PRODUCTION, padded);
+    expect(await openReference(sealed, ID_ANDROID_PRODUCTION, plain)).toBe(TOKEN);
+    const sealedPlain = await sealReference(TOKEN, ID_ANDROID_PRODUCTION, plain);
+    expect(await openReference(sealedPlain, ID_ANDROID_PRODUCTION, padded)).toBe(TOKEN);
+    // Long enough only with its whitespace.
+    expect(settings({ CLUB_PASS_SEALING_SECRET: `${'s'.repeat(31)}\n` }).enabled).toBe(false);
+    expect(settings({ CLUB_PASS_SEALING_SECRET: `  ${'s'.repeat(30)}  ` }).enabled).toBe(false);
+  });
+
+  it('refuses a verification secret that repeats a managed key, with one log line', () => {
+    const log = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    try {
+      expect(settings({ CLUB_PASS_VERIFICATION_SECRET: MANAGED.adminKey }).enabled).toBe(false);
+      expect(settings({ CLUB_PASS_VERIFICATION_SECRET: MANAGED.secret }).enabled).toBe(false);
+      expect(log).toHaveBeenCalledTimes(2);
+      const lines = log.mock.calls.map((call) => call.map(String).join(' '));
+      for (const line of lines) {
+        expect(line).toContain('CLUB_PASS_VERIFICATION_SECRET');
+        expect(line).not.toContain(MANAGED.adminKey);
+        expect(line).not.toContain(MANAGED.secret);
+      }
+      log.mockClear();
+      expect(enabledSettings().enabled).toBe(true);
+      expect(settings({ CLUB_PASS_VERIFICATION_SECRET: undefined }).enabled).toBe(false);
+      expect(log).not.toHaveBeenCalled();
+    } finally {
+      log.mockRestore();
+    }
+  });
+
   it('ends sales on a typo, with one log line', () => {
     const log = vi.spyOn(console, 'error').mockImplementation(() => undefined);
     try {
