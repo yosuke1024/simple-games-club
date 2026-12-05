@@ -20,12 +20,19 @@ import {
   MANAGED_SECRET,
   apiCaller,
   newClock,
+  passVars,
   type ServerOptions,
   type TestServer,
 } from '../helpers.js';
 import { OPTIONS_FILE, OUT_DIR, ROOT } from '../workers/globalSetup.js';
 
 type Bindings = Record<string, string>;
+
+/** The stub of the options in force when the request arrives, so `reopen` may replace it. */
+const stub = (options: ServerOptions) => {
+  if (options.passes === null) throw new Error('passes are not configured');
+  return options.passes.stub;
+};
 
 function bindingsFor(options: ServerOptions): Bindings {
   const bindings: Bindings = {
@@ -49,6 +56,7 @@ function bindingsFor(options: ServerOptions): Bindings {
     bindings.CLUB_MANAGED_SECRET = MANAGED_SECRET;
     bindings.CLUB_MANAGED_ADMIN_KEY = MANAGED_ADMIN_KEY;
   }
+  if (options.passes !== null) Object.assign(bindings, passVars(options.passes));
   return bindings;
 }
 
@@ -69,6 +77,15 @@ export async function startWorkersServer(overrides: Partial<ServerOptions>): Pro
           scriptPath: join(OUT_DIR, 'index.js'),
           // wrangler.toml's [vars] are replaced, not merged: the tests choose every value.
           bindings: bindingsFor(options),
+          // The verification service as a service binding, the way a deployment reaches it;
+          // only the path and query of the request reach the stub.
+          ...(options.passes === null
+            ? {}
+            : {
+                serviceBindings: {
+                  PASS_VERIFIER: (request: Request) => stub(options).handle(request),
+                },
+              }),
         } as V4WorkerOptions,
       ],
       durableObjectsPersist: dir,

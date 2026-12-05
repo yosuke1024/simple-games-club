@@ -38,6 +38,8 @@ export default defineConfig({
             'test/managed-floor-registry.test.ts',
             'test/node-origin.test.ts',
             'test/api-drain.test.ts',
+            'test/managed-pass-units.test.ts',
+            'test/managed-pass-store.test.ts',
           ],
           env: { CLUB_IMPL: 'workers' },
           globalSetup: ['test/workers/globalSetup.ts'],
