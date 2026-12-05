@@ -214,7 +214,9 @@ floor club before it asks the club, so the eleventh attempt in a minute from one
 answered 429 by the directory. An approval at the floor club is checked against the club's
 owners before anything else, so what is said above about approvals applies only to an
 owner's; anyone else, or a request with no valid token, is answered 403
-`subscription_inactive` by the directory and the club is not asked. A
+`subscription_inactive` by the directory and the club is not asked; an owner's approvals
+there are counted by the directory at the club's per-member rate, so one over it in a
+minute is answered 429 by the directory. A
 holder with no club may create one, and a retry with its `clientId`
 resumes it; only the floor club may finish provisioning. Every other club of the
 holder, and the floor club above the limit, is blocked as described above; removing

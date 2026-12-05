@@ -147,6 +147,10 @@ export function createManagedApi(options: {
   // and client address (the club's own join limit is per club, so one club's count must
   // not block another's).
   const floorJoinLimiter = new RateLimiter(DEFAULT_LIMITS.ipPerMinute, 60_000);
+  // A floor approval the directory refuses never reaches the club's own per-member limit.
+  // This counts an owner's floor approvals at the same rate, per club and token (a token
+  // is one member's); only after the owner check, so no unverified token is ever a key.
+  const floorApprovalLimiter = new RateLimiter(DEFAULT_LIMITS.memberPerMinute, 60_000);
   const clubMutations = new Map<string, Promise<void>>();
 
   // The directory and a tenant are different databases. Keep each metadata mutation and
@@ -305,9 +309,10 @@ export function createManagedApi(options: {
           const admitAtFloor = use === 'admission' && floor === club.id;
           // Before the body, the lock and any other tenant call: an unauthenticated join must
           // not buy a tenant read per attempt, and only an owner's approval is asked about.
-          // The club counts an owner's requests by member; anyone else costs one token
-          // lookup and is refused here, never forwarded (they could become an owner before
-          // the forward, and would then pass the floor unchecked).
+          // An owner's approvals are counted here at the club's per-member rate; anyone else
+          // costs one token lookup and is refused here, never counted and never forwarded
+          // (they could become an owner before the forward, and would then pass the floor
+          // unchecked).
           if (admitAtFloor) {
             if (apiPath === '/api/v1/join') {
               if (!floorJoinLimiter.allow(`${club.id} ${request.clientIp}`, request.now.getTime()))
@@ -316,6 +321,8 @@ export function createManagedApi(options: {
               const token = bearerToken(request.header('authorization'));
               if (token === null || !(await transport.authorizeOwner(club.id, token, credential)))
                 throw inactive();
+              const key = `${club.id} ${hashToken(config.secret, token)}`;
+              if (!floorApprovalLimiter.allow(key, request.now.getTime())) throw rateLimited();
             }
           }
           const stopped =

@@ -557,6 +557,31 @@ describe("the floor's join limit and owner check", { timeout: 30_000 }, () => {
       5,
     );
   });
+
+  it("answers an owner's sixty-first refused approval in a minute 429", async () => {
+    const owner = await grant('billing_limit_2');
+    const a = await create(owner, 'approval-limit-club');
+    await grow(a, 5);
+    await settings(a, { visibility: 'public', approvalRequired: true });
+    const pending = await join(a);
+    expect(pending.status).toBe(202);
+    const id = pending.json.request.id as string;
+    await setUntil(owner, EXPIRED);
+    const approve = () =>
+      server.api(`${a.path}/join-requests/${id}/approve`, { token: a.token, body: {} });
+    for (let count = 0; count < 60; count += 1) refused(await approve());
+    const limited = await approve();
+    expect(limited.status).toBe(429);
+    expect(limited.json.error.code).toBe('rate_limited');
+
+    const requests = await server.api(`${a.path}/join-requests`, { token: a.token });
+    expect(requests.status).toBe(200);
+    expect(requests.json.map((request: { id: string }) => request.id)).toEqual([id]);
+    const portfolio = await server.api(`${ROOT}/owner`, { token: owner.token });
+    expect(portfolio.json.clubs.find((club: { id: string }) => club.id === a.id).memberCount).toBe(
+      5,
+    );
+  });
 });
 
 describe('the stopped mark on the membership answer', { timeout: 30_000 }, () => {
