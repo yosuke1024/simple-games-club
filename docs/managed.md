@@ -203,10 +203,13 @@ floor club has no more members than Trial's per-club limit, it keeps challenges,
 submissions, album creation and its directory listing; below that limit it also accepts
 joins, invite issuance and approvals. Joins and approvals are judged by the club's own
 member count, read just before the club is asked; the other checks use the directory's
-cached count. At the limit, an approval of a request that is not in the club's pending list
-(already approved, rejected, or unknown) is passed through and gets the club's own answer: a
-retried approval gets the same answer as the first time, and any other gets the club's
-refusal. The directory itself applies the club's per-address join limit to joins at the
+cached count. At the limit, the directory asks the club, without changing anything, whether
+an owner's approval would add a member. One that would not (the request is already approved,
+rejected, expired or unknown, or its member was already written by an approval that was
+interrupted) is passed through and gets the club's own answer: a retried or interrupted
+approval is answered as approved, and any other gets the club's refusal. One that would add
+a member is refused 403 `subscription_inactive`. The directory itself applies the club's
+per-address join limit to joins at the
 floor club before it asks the club, so the eleventh attempt in a minute from one address is
 answered 429 by the directory. An approval at the floor club is checked against the club's
 owners before anything else, so what is said above about approvals applies only to an

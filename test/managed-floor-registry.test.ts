@@ -1,15 +1,22 @@
 /**
  * The registry's side of the floor and the stopped mark, against a recorded tenant: the
  * answer text at the transport boundary, and floor choice with a reservation that never
- * finished (no HTTP path leaves one behind on purpose). Node only.
+ * finished (no HTTP path leaves one behind on purpose); and, over a real tenant, an approval
+ * interrupted between its two statements. Node only.
  */
 import { afterEach, describe, expect, it } from 'vitest';
 import { hashToken } from '../src/auth/tokens.js';
 import { openDatabase, type NodeDatabase } from '../src/db/database.js';
+import { Store } from '../src/db/store.js';
 import type { ApiRequest, ApiResponse } from '../src/http/api.js';
 import { createManagedApi } from '../src/managed/api.js';
 import { ManagedStore, type ManagedClub } from '../src/managed/store.js';
-import type { ManagedSession, ManagedTransport } from '../src/managed/tenant.js';
+import {
+  ManagedTenant,
+  managedMemberToken,
+  type ManagedSession,
+  type ManagedTransport,
+} from '../src/managed/tenant.js';
 
 const databases: NodeDatabase[] = [];
 afterEach(() => {
@@ -72,11 +79,9 @@ function harness(validUntil: string) {
     credentialVersion: 1,
   });
   const calls: string[] = [];
-  // What the tenant's pending list answers, and every request that asked for it.
-  const pending: { reply: ApiResponse | Error } = {
-    reply: { status: 200, headers: {}, body: '[]' },
-  };
-  const listRequests: Array<{ request: ApiRequest; body: number }> = [];
+  // What the tenant says about an approval (would it add a member?), and every question.
+  const admission: { reply: boolean | Error } = { reply: false };
+  const admits: Array<{ id: string; requestId: string; now: Date }> = [];
   // Every describe() the registry made, by club id: a tenant read like any other call.
   const describes: string[] = [];
   // Every authorizeOwner() the registry made: club id and token.
@@ -132,6 +137,11 @@ function harness(validUntil: string) {
       owners.push(`${id} ${token}`);
       return token === 'owner-token';
     },
+    admits: async (id, requestId, now) => {
+      admits.push({ id, requestId, now });
+      if (admission.reply instanceof Error) throw admission.reply;
+      return admission.reply;
+    },
     describe: async (id) => {
       describes.push(id);
       return {
@@ -142,13 +152,6 @@ function harness(validUntil: string) {
     },
     request: async (id, request): Promise<ApiResponse> => {
       calls.push(`${request.method} ${id} ${request.url.pathname}`);
-      if (request.url.pathname === '/api/v1/join-requests') {
-        let body = 0;
-        for await (const chunk of request.body.chunks()) body += chunk.byteLength;
-        listRequests.push({ request, body });
-        if (pending.reply instanceof Error) throw pending.reply;
-        return pending.reply;
-      }
       const text = request.url.pathname.startsWith('/api/v1/online-membership')
         ? tenantText(id)
         : '{}';
@@ -170,8 +173,8 @@ function harness(validUntil: string) {
   return {
     store,
     calls,
-    pending,
-    listRequests,
+    admission,
+    admits,
     describes,
     owners,
     reserve,
@@ -283,7 +286,6 @@ describe('the floor club', () => {
 
 describe('an approval at the floor club member limit', () => {
   const FLOOR = 'c_floorfloor01';
-  const listCall = `GET ${FLOOR} /api/v1/join-requests`;
   const approveCall = (segment: string) => `POST ${FLOOR} /api/v1/join-requests/${segment}/approve`;
   const atLimit = () => {
     const h = harness(EXPIRED);
@@ -291,81 +293,40 @@ describe('an approval at the floor club member limit', () => {
     return h;
   };
 
-  it("asks the club's pending list as the caller, then forwards a request not in it", async () => {
-    const h = atLimit();
-    h.pending.reply = {
-      status: 200,
-      headers: {},
-      body: JSON.stringify([{ id: 'jr_fakeother00', nickname: 'Fake', status: 'pending' }]),
-    };
-    // The POST presents its own content-length and content-type; the list request must not.
-    const response = await h.approve(FLOOR, 'jr_fakedone000', '?fake=1', (post) => ({
-      ...post,
-      header: (name) =>
-        name === 'content-length'
-          ? post.body.contentLength
-          : name === 'content-type'
-            ? 'application/json'
-            : post.header(name),
-    }));
-    expect(response.status).toBe(200);
-    expect(h.calls).toEqual([listCall, approveCall('jr_fakedone000')]);
-
-    expect(h.listRequests).toHaveLength(1);
-    const { request, body } = h.listRequests[0]!;
-    expect(request.method).toBe('GET');
-    expect(request.url.pathname).toBe('/api/v1/join-requests');
-    expect(request.url.search).toBe('');
-    expect(request.header('authorization')).toBe('Bearer owner-token');
-    expect(request.header('content-length')).toBeUndefined();
-    expect(request.header('content-type')).toBeUndefined();
-    expect(request.body.contentLength).toBeUndefined();
-    expect(request.body.contentType).toBeUndefined();
-    expect(body).toBe(0);
-    expect(request.clientIp).toBe('192.0.2.1');
-    expect(request.now).toBe(NOW);
-    expect(request.origin).toBe(`https://managed.example.test/clubs/${FLOOR}`);
+  it('asks the club once whether the approval would add a member, then forwards a no', async () => {
+    for (const members of [5, 6]) {
+      const h = harness(EXPIRED);
+      h.reserve(FLOOR, true, members);
+      h.admission.reply = false;
+      const response = await h.approve(FLOOR, 'jr_fakedone000', '?fake=1');
+      expect(response.status, String(members)).toBe(200);
+      expect(h.admits).toEqual([{ id: FLOOR, requestId: 'jr_fakedone000', now: NOW }]);
+      expect(h.admits[0]!.now).toBe(NOW);
+      expect(h.calls).toEqual([approveCall('jr_fakedone000')]);
+    }
   });
 
-  it('refuses unless the answer is a 200 list of ids without this one', async () => {
-    const h = atLimit();
-    const answers: ApiResponse[] = [
-      { status: 200, headers: {}, body: JSON.stringify([{ id: 'jr_fakedone000' }]) },
-      {
-        status: 200,
-        headers: {},
-        body: JSON.stringify([{ id: 'jr_fakeother00' }, { id: 'jr_fakedone000' }]),
-      },
-      { status: 401, headers: {}, body: '[]' },
-      { status: 403, headers: {}, body: '[]' },
-      { status: 429, headers: {}, body: '[]' },
-      { status: 500, headers: {}, body: '[]' },
-      { status: 204, headers: {}, body: null },
-      { status: 200, headers: {}, body: null },
-      { status: 200, headers: {}, body: 'not json' },
-      { status: 200, headers: {}, body: '{}' },
-      { status: 200, headers: {}, body: '[null]' },
-      { status: 200, headers: {}, body: '[["jr_fakeother00"]]' },
-      { status: 200, headers: {}, body: '[{"id":1}]' },
-      { status: 200, headers: {}, body: '[{"nickname":"jr_fakeother00"}]' },
-      { status: 200, headers: {}, body: '["jr_fakeother00"]' },
-    ];
-    for (const answer of answers) {
-      h.pending.reply = answer;
-      const response = await h.approve(FLOOR, 'jr_fakedone000');
-      expect(response.status, answer.body ?? String(answer.status)).toBe(403);
+  it('refuses an approval that would add a member, forwarding nothing', async () => {
+    for (const members of [5, 6]) {
+      const h = harness(EXPIRED);
+      h.reserve(FLOOR, true, members);
+      h.admission.reply = true;
+      const response = await h.approve(FLOOR, 'jr_fakepending');
+      expect(response.status, String(members)).toBe(403);
       expect(code(response)).toBe('subscription_inactive');
+      expect(h.admits).toEqual([{ id: FLOOR, requestId: 'jr_fakepending', now: NOW }]);
+      expect(h.calls).toEqual([]);
     }
-    expect(h.calls).toEqual(answers.map(() => listCall));
   });
 
   it('lets a thrown transport error propagate as a 500, forwarding nothing', async () => {
     const h = atLimit();
-    h.pending.reply = new Error('fake tenant unreachable');
+    h.admission.reply = new Error('fake tenant unreachable');
     const response = await h.approve(FLOOR, 'jr_fakedone000');
     expect(response.status).toBe(500);
     expect(code(response)).toBe('internal_error');
-    expect(h.calls).toEqual([listCall]);
+    expect(h.admits).toHaveLength(1);
+    expect(h.calls).toEqual([]);
   });
 
   it('refuses a segment that is not an id as the club writes it, without asking', async () => {
@@ -384,15 +345,21 @@ describe('an approval at the floor club member limit', () => {
     expect(h.calls).toEqual([]);
   });
 
-  it('never asks for a join, nor below the limit', async () => {
+  it('never asks for a join, a segment that is not an id, nor below the limit', async () => {
     const h = atLimit();
+    h.admission.reply = false;
     expect(code(await h.join(FLOOR))).toBe('subscription_inactive');
+    for (const segment of ['jr%5Ffakedone00', 'jr_fake.done00', `jr_${'a'.repeat(62)}`]) {
+      expect(code(await h.approve(FLOOR, segment)), segment).toBe('subscription_inactive');
+    }
+    expect(h.admits).toEqual([]);
     expect(h.calls).toEqual([]);
 
     const below = harness(EXPIRED);
     below.reserve(FLOOR, true, 4);
-    below.pending.reply = new Error('must not be asked');
+    below.admission.reply = new Error('must not be asked');
     expect((await below.approve(FLOOR, 'jr_fakedone000')).status).toBe(200);
+    expect(below.admits).toEqual([]);
     expect(below.calls).toEqual([approveCall('jr_fakedone000')]);
   });
 });
@@ -554,5 +521,285 @@ describe("the floor's join limit and owner check, before the club is asked", () 
     expect(h.calls).toEqual(
       Array.from({ length: 2 }, () => `POST ${FLOOR} /api/v1/join-requests/jr_fakedone000/approve`),
     );
+  });
+});
+
+/**
+ * A real tenant and database behind the registry: states the HTTP harness cannot reach,
+ * because no request stops a process between the two statements of an approval.
+ */
+describe('an approval at the floor club member limit, against a real club', () => {
+  const CLUB = 'c_floorreal001';
+  const TENANT_CONFIG = {
+    setupKey: null,
+    secret: SECRET,
+    corsOrigins: [],
+    openJoin: false,
+    hosting: { provider: 'managed', manageUrl: null },
+  };
+  const LATER = new Date(NOW.getTime() + 60 * 60 * 1000).toISOString();
+
+  function realClub(validUntil = EXPIRED) {
+    const registryDb = openDatabase(':memory:');
+    const tenantDb = openDatabase(':memory:');
+    databases.push(registryDb, tenantDb);
+    const registry = new ManagedStore(registryDb.driver);
+    registry.addOwner({
+      id: OWNER_ID,
+      reference: 'fixture',
+      plan: 'basic',
+      tokenHash: hashToken(SECRET, 'owner-token'),
+      createdAt: NOW.toISOString(),
+      validUntil,
+      credentialVersion: 1,
+    });
+    const club: ManagedClub = {
+      id: CLUB,
+      ownerId: OWNER_ID,
+      clientId: 'client-real',
+      name: 'Club',
+      nickname: 'Owner',
+      createdAt: CREATED,
+      memberCount: 1,
+      status: 'provisioning',
+      visibility: 'private',
+      approvalRequired: false,
+      allowedGameIds: null,
+    };
+    registry.reserveClub(club);
+    const tenant = new ManagedTenant(tenantDb.driver, TENANT_CONFIG);
+    const ownerToken = managedMemberToken(SECRET, OWNER_ID, CLUB, 1);
+    tenant.initialize({ club, memberToken: ownerToken, credentialVersion: 1, maxMembers: 50 });
+    const store = new Store(tenantDb.driver);
+    const asked: string[] = [];
+    const transport: ManagedTransport = {
+      initialize: async (input) => tenant.initialize(input),
+      connect: async (_id, key) => tenant.connect(key),
+      describe: async () => tenant.describe(),
+      rekeyOwner: async (_id, key) => tenant.rekeyOwner(key),
+      authorizeOwner: async (_id, token, key) => tenant.authorizeOwner(token, key),
+      admits: async (_id, requestId, now) => {
+        asked.push(requestId);
+        return tenant.approvalAdmits(requestId, now);
+      },
+      request: async (_id, input, key) => tenant.handle(input, key),
+    };
+    const api = createManagedApi({
+      store: registry,
+      config: { secret: SECRET, adminKey: 'test-managed-admin-0123456789abcdef', corsOrigins: [] },
+      transport,
+    });
+    let serial = 0;
+    const member = () => {
+      serial += 1;
+      return store.createMember(
+        `m_fakemember${serial}`,
+        'Fake',
+        'member',
+        hashToken(SECRET, `fake-member-${serial}`),
+        CREATED,
+      ).id;
+    };
+    /** A pending request, as `requestAdmission` writes one. */
+    const pending = (id: string, expiresAt = LATER) => {
+      expect(
+        store.policy.createRequest({
+          id,
+          nickname: 'Fake',
+          tokenHash: hashToken(SECRET, `fake-request-${id}`),
+          memberId: `m_for_${id}`,
+          status: 'pending',
+          createdAt: CREATED,
+          expiresAt,
+        }),
+      ).toBe(true);
+      return store.policy.requestById(id)!;
+    };
+    /**
+     * The state a stop between `approveRequest`'s two statements leaves: its first statement
+     * (the member INSERT, copied verbatim) ran, its status UPDATE did not.
+     */
+    const interrupted = (id: string) => {
+      const request = pending(id);
+      tenantDb.driver.run(
+        `INSERT OR IGNORE INTO members (id, nickname, role, joined_at, token_hash)
+         SELECT member_id, nickname, 'member', ?, token_hash FROM join_requests
+         WHERE id = ? AND status = 'pending' AND expires_at > ?
+           AND (SELECT COUNT(*) FROM members WHERE revoked_at IS NULL) < ?`,
+        NOW.toISOString(),
+        id,
+        NOW.toISOString(),
+        50,
+      );
+      expect(store.memberById(request.memberId)).not.toBeNull();
+      expect(store.policy.requestById(id)!.status).toBe('pending');
+      return request;
+    };
+    const sync = () => registry.syncClub(CLUB, tenant.describe());
+    const approve = (id: string) =>
+      api.handle({
+        ...apiRequest('POST', `/clubs/${CLUB}/api/v1/join-requests/${id}/approve`, {}),
+        header: (name) => (name === 'authorization' ? `Bearer ${ownerToken}` : undefined),
+      });
+    return {
+      tenant,
+      store,
+      tenantDb,
+      registry,
+      asked,
+      member,
+      pending,
+      interrupted,
+      sync,
+      approve,
+    };
+  }
+
+  it('completes an interrupted approval at five members and still refuses a new one', async () => {
+    const c = realClub();
+    c.member();
+    c.member();
+    c.member();
+    const stopped = c.interrupted('jr_fakestopped');
+    c.pending('jr_fakepending');
+    expect(c.store.countActive()).toBe(5);
+    c.sync();
+
+    const retried = await c.approve('jr_fakestopped');
+    expect(retried.status).toBe(200);
+    expect(JSON.parse(retried.body!).status).toBe('approved');
+    expect(c.store.countActive()).toBe(5);
+    expect(c.store.policy.requestById(stopped.id)!.status).toBe('approved');
+
+    const refusedNew = await c.approve('jr_fakepending');
+    expect(refusedNew.status).toBe(403);
+    expect(code(refusedNew)).toBe('subscription_inactive');
+    expect(c.store.countActive()).toBe(5);
+    expect(c.store.policy.requestById('jr_fakepending')!.status).toBe('pending');
+    expect(c.asked).toEqual(['jr_fakestopped', 'jr_fakepending']);
+  });
+
+  it('passes through an interrupted approval whose member was then removed', async () => {
+    const c = realClub();
+    const stopped = c.interrupted('jr_fakestopped');
+    c.store.revokeMember(stopped.memberId, NOW.toISOString());
+    for (let i = 0; i < 4; i += 1) c.member();
+    expect(c.store.countActive()).toBe(5);
+    c.sync();
+
+    const retried = await c.approve('jr_fakestopped');
+    expect(retried.status).toBe(200);
+    expect(JSON.parse(retried.body!).status).toBe('approved');
+    expect(c.store.countActive()).toBe(5);
+    expect(c.store.memberById(stopped.memberId)!.revokedAt).not.toBeNull();
+    expect(c.asked).toEqual(['jr_fakestopped']);
+  });
+
+  it("passes through a request that has expired by the request's clock", async () => {
+    const c = realClub();
+    for (let i = 0; i < 4; i += 1) c.member();
+    c.pending('jr_fakeexpired', NOW.toISOString());
+    c.sync();
+
+    const late = await c.approve('jr_fakeexpired');
+    expect(late.status).toBe(409);
+    expect(code(late)).toBe('request_decided');
+    expect(c.store.countActive()).toBe(5);
+    expect(c.store.memberById('m_for_jr_fakeexpired')).toBeNull();
+    expect(c.asked).toEqual(['jr_fakeexpired']);
+  });
+});
+
+describe('ManagedTenant.approvalAdmits', () => {
+  const tenantOf = () => {
+    const db = openDatabase(':memory:');
+    databases.push(db);
+    const tenant = new ManagedTenant(db.driver, {
+      setupKey: null,
+      secret: SECRET,
+      corsOrigins: [],
+      openJoin: false,
+      hosting: { provider: 'managed', manageUrl: null },
+    });
+    const club: ManagedClub = {
+      id: 'c_flooradmit01',
+      ownerId: OWNER_ID,
+      clientId: 'client-admit',
+      name: 'Club',
+      nickname: 'Owner',
+      createdAt: CREATED,
+      memberCount: 1,
+      status: 'provisioning',
+      visibility: 'private',
+      approvalRequired: false,
+      allowedGameIds: null,
+    };
+    tenant.initialize({
+      club,
+      memberToken: managedMemberToken(SECRET, OWNER_ID, club.id, 1),
+      credentialVersion: 1,
+      maxMembers: 50,
+    });
+    const store = new Store(db.driver);
+    const add = (id: string, expiresAt: string) =>
+      store.policy.createRequest({
+        id,
+        nickname: 'Fake',
+        tokenHash: hashToken(SECRET, `fake-request-${id}`),
+        memberId: `m_for_${id}`,
+        status: 'pending',
+        createdAt: CREATED,
+        expiresAt,
+      });
+    const snapshot = () =>
+      ['join_requests', 'members', 'meta', 'club_settings'].map((table) =>
+        db.driver.all(`SELECT * FROM ${table} ORDER BY rowid`),
+      );
+    return { db, tenant, store, add, snapshot };
+  };
+  const LATER = new Date(NOW.getTime() + 1).toISOString();
+
+  it('is true only for a pending, unexpired request with no member row', () => {
+    const t = tenantOf();
+    for (const id of [
+      'jr_fakepending',
+      'jr_fakeapproved',
+      'jr_fakerejected',
+      'jr_fakecancel',
+      'jr_fakeactive',
+      'jr_fakerevoked',
+    ])
+      t.add(id, LATER);
+    t.add('jr_fakeexpired', NOW.toISOString());
+    expect(
+      t.store.policy.approveRequest(
+        t.store.policy.requestById('jr_fakeapproved')!,
+        NOW.toISOString(),
+        50,
+      ),
+    ).toBe(true);
+    t.store.policy.decideRequest('jr_fakerejected', 'rejected', NOW.toISOString());
+    t.store.policy.decideRequest('jr_fakecancel', 'cancelled', NOW.toISOString());
+    t.store.createMember('m_for_jr_fakeactive', 'Fake', 'member', 'fake-hash-active', CREATED);
+    t.store.createMember('m_for_jr_fakerevoked', 'Fake', 'member', 'fake-hash-revoked', CREATED);
+    t.store.revokeMember('m_for_jr_fakerevoked', NOW.toISOString());
+
+    const before = t.snapshot();
+    expect(t.tenant.approvalAdmits('jr_fakepending', NOW)).toBe(true);
+    for (const id of [
+      'jr_fakeapproved',
+      'jr_fakerejected',
+      'jr_fakecancel',
+      'jr_fakeexpired',
+      'jr_fakeunknown',
+      'jr_fakeactive',
+      'jr_fakerevoked',
+    ])
+      expect(t.tenant.approvalAdmits(id, NOW), id).toBe(false);
+    // Expiry is judged by the clock it is given, at the instant the route prunes.
+    expect(t.tenant.approvalAdmits('jr_fakepending', new Date(LATER))).toBe(false);
+    expect(t.tenant.approvalAdmits('jr_fakeexpired', new Date(NOW.getTime() - 1))).toBe(true);
+    expect(t.snapshot()).toEqual(before);
+    expect(t.store.policy.requestById('jr_fakeexpired')!.status).toBe('pending');
   });
 });

@@ -30,32 +30,6 @@ export const floorClubId = (clubs: readonly ManagedClub[]): string | null =>
 export const isRequestId = (segment: string): boolean => /^[A-Za-z0-9_-]{1,64}$/.test(segment);
 
 /**
- * True only when `text` is the tenant's pending list (an array of objects with a string
- * `id`) and `id` is not among them. Anything else counts as possibly pending.
- */
-export function absentFromPending(text: string | null, id: string): boolean {
-  if (text === null) return false;
-  let list: unknown;
-  try {
-    list = JSON.parse(text);
-  } catch {
-    return false;
-  }
-  return (
-    Array.isArray(list) &&
-    list.every(
-      (item: unknown) =>
-        typeof item === 'object' &&
-        item !== null &&
-        !Array.isArray(item) &&
-        'id' in item &&
-        typeof item.id === 'string' &&
-        item.id !== id,
-    )
-  );
-}
-
-/**
  * Adds `"stopped":true` as the last key of `club`. The tenant's text is `JSON.stringify`
  * output, so parsing and re-serialising it reproduces every other byte.
  */

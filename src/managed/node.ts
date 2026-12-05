@@ -34,6 +34,7 @@ export function createNodeManaged(config: Config): { api: ManagedApi; close(): v
       describe: async (id) => tenant(id).describe(),
       rekeyOwner: async (id, credential) => tenant(id).rekeyOwner(credential),
       authorizeOwner: async (id, token, credential) => tenant(id).authorizeOwner(token, credential),
+      admits: async (id, requestId, now) => tenant(id).approvalAdmits(requestId, now),
       request: (id, request, credential) => tenant(id).handle(request, credential),
     },
   });

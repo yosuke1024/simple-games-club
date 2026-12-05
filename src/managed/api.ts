@@ -23,7 +23,6 @@ import { RateLimiter } from '../http/rateLimit.js';
 import { DEFAULT_LIMITS } from '../limits.js';
 import * as v from '../validate.js';
 import {
-  absentFromPending,
   active,
   FLOOR_CLUBS,
   FLOOR_MEMBERS,
@@ -339,40 +338,22 @@ export function createManagedApi(options: {
               },
             };
           }
-          // At the limit an approval may be the retry of one whose answer was lost: the
-          // tenant answers a decided request again without making a member. Its own pending
-          // list, asked with the caller's credentials, says which; inside this lock no id can
-          // become pending (new ones come from joins, which take the same lock). A thrown
-          // transport error propagates, as one from describe() does: a 500 creates nothing.
+          // At the limit an approval may be the retry of one that already made its member
+          // (its answer was lost, or the club stopped between writing the member and marking
+          // the request approved): the club then answers without adding anyone. The club
+          // says, reading only, whether approving would add a member now. Inside this lock
+          // nothing turns its "no" into a "yes" before the forward: a new pending request
+          // comes from a join, which takes the same lock; a decided request never returns to
+          // pending; a member row is revoked, never deleted. A thrown transport error
+          // propagates, as one from describe() does: a 500 creates nothing.
           const approval = /^\/api\/v1\/join-requests\/([^/]+)\/approve$/.exec(apiPath)?.[1];
-          const notPending = async (): Promise<boolean> => {
-            if (approval === undefined || !isRequestId(approval)) return false;
-            const url = new URL(request.url);
-            url.pathname = '/api/v1/join-requests';
-            url.search = '';
-            const pending = await transport.request(
-              club.id,
-              {
-                ...request,
-                method: 'GET',
-                url,
-                // The POST's body headers are not this request's.
-                header: (name) =>
-                  name === 'content-length' || name === 'content-type'
-                    ? undefined
-                    : request.header(name),
-                body: { contentLength: undefined, contentType: undefined, async *chunks() {} },
-                origin: `${origin}/clubs/${club.id}`,
-              },
-              credential,
-            );
-            return pending.status === 200 && absentFromPending(pending.body, approval);
-          };
           const forward = async (): Promise<ApiResponse> => {
             if (
               admitAtFloor &&
               (await transport.describe(club.id)).memberCount >= FLOOR_MEMBERS &&
-              !(await notPending())
+              (approval === undefined ||
+                !isRequestId(approval) ||
+                (await transport.admits(club.id, approval, request.now)))
             )
               throw inactive();
             let hidden = false;
