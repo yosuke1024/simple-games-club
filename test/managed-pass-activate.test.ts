@@ -1024,6 +1024,60 @@ describe('POST /passes/activate limits', () => {
     expect((await activate(who, android(TOKEN))).status).toBe(400);
   });
 
+  // A request is charged to the hour it arrived in, though its block runs only once its body
+  // is in. On Workers the arrival clock travels in the request's own header, so the hold can
+  // be made over HTTP; Node reads its clock when the request begins, which a test outside the
+  // process cannot pin, so the store test holds it there in-process instead.
+  it.skipIf(onNode)(
+    'refuses a request from the hour its contract used up, held while the next hour counted',
+    async () => {
+      await start();
+      const x = await owner();
+      const y = await owner();
+      pending();
+      for (let minute = 50; minute < 56; minute += 1) {
+        at(`2026-09-09T10:${minute}:00.000Z`);
+        expect((await activate(x, android(TOKEN))).status).toBe(202);
+      }
+      const text = JSON.stringify(android(TOKEN_2));
+      const half = text.length >> 1;
+      let release = (): void => {};
+      const released = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const encoder = new TextEncoder();
+      const held = fetch(`${server.url}${ROOT}/passes/activate`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${x.token}`,
+          'Content-Type': 'application/json',
+          'X-Forwarded-For': freshAddress(),
+          'X-Club-Test-Now': '2026-09-09T10:59:59.000Z',
+        },
+        body: new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(encoder.encode(text.slice(0, half)));
+          },
+          async pull(controller) {
+            await released;
+            controller.enqueue(encoder.encode(text.slice(half)));
+            controller.close();
+          },
+        }),
+        // Node's fetch requires this for a streaming request body.
+        duplex: 'half',
+      } as RequestInit);
+      at('2026-09-09T11:00:01.000Z');
+      expect((await activate(y, android(TOKEN_3))).status).toBe(202);
+      const calls = stub.calls.length;
+      release();
+      const reply = await held;
+      expect(reply.status).toBe(429);
+      expect(((await reply.json()) as { error: { code: string } }).error.code).toBe('rate_limited');
+      expect(stub.calls).toHaveLength(calls);
+    },
+  );
+
   it('hands back no unit for a purchase the service calls invalid', async () => {
     // At 10 %: activate cap 45, of which contracts without a paid pass may use 30.
     await start({ capPercent: 10 });

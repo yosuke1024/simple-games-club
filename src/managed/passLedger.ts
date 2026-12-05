@@ -111,6 +111,11 @@ export interface CounterKey {
   period: string;
 }
 
+/** A cell to count in, with the period just before its own: the oldest one a count keeps. */
+export interface CounterTake extends CounterKey {
+  previous: string;
+}
+
 export interface PassStats {
   applied: number;
   revoked: number;
@@ -356,9 +361,11 @@ export class PassLedger {
 
   /**
    * One unit in each cell. Counters only go up — nothing hands a unit back — and every period
-   * is a sortable window, so older periods of the same bucket can go.
+   * is a sortable window, so periods before `previous` can go. Each count keeps its current and
+   * its previous period: a request that arrived before the boundary and is still reading its
+   * body is charged to the period of its arrival, and must find that period's count intact.
    */
-  takeCounters(list: readonly CounterKey[]): void {
+  takeCounters(list: readonly CounterTake[]): void {
     for (const key of list) {
       this.db.run(
         `INSERT INTO managed_pass_counters (bucket, subject, period, count) VALUES (?, ?, ?, 1)
@@ -370,7 +377,7 @@ export class PassLedger {
       this.db.run(
         'DELETE FROM managed_pass_counters WHERE bucket = ? AND period < ?',
         key.bucket,
-        key.period,
+        key.previous,
       );
     }
   }

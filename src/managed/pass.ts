@@ -249,6 +249,14 @@ export function addUtcMonths(iso: string, n: number): string {
 export const dayOf = (now: Date): string => now.toISOString().slice(0, 10);
 /** The UTC clock hour of the counters (`YYYY-MM-DDTHH`). */
 export const hourOf = (now: Date): string => now.toISOString().slice(0, 13);
+/** The UTC day before `dayOf(now)`, by date arithmetic so month and year ends roll over. */
+export function previousDayOf(now: Date): string {
+  const date = new Date(now.getTime());
+  date.setUTCDate(date.getUTCDate() - 1);
+  return dayOf(date);
+}
+/** The UTC clock hour before `hourOf(now)`. */
+export const previousHourOf = (now: Date): string => hourOf(new Date(now.getTime() - 3_600_000));
 
 const later = (iso: string, ms: number): string => new Date(Date.parse(iso) + ms).toISOString();
 

@@ -23,6 +23,8 @@ import {
   PASS_BODY_BYTES,
   parseProof,
   passBinding,
+  previousDayOf,
+  previousHourOf,
   refundPlan,
   type EnabledPassSettings,
   type PassCaps,
@@ -33,7 +35,7 @@ import {
 import {
   passRecord,
   type Atomic,
-  type CounterKey,
+  type CounterTake,
   type PassLedger,
   type PassRow,
   type PassStats,
@@ -216,12 +218,17 @@ export function takeActivateCounters(
   now: Date,
 ): CounterResult {
   const { ledger, limits } = deps;
-  const day = dayOf(now);
+  const day = { period: dayOf(now), previous: previousDayOf(now) };
   const unpaid = !ledger.hasPaidPass(ownerId);
-  const hourKey: CounterKey = { bucket: 'activate-owner', subject: ownerId, period: hourOf(now) };
-  const dayKey: CounterKey = { bucket: 'activate-owner-day', subject: ownerId, period: day };
-  const clubKey: CounterKey = { bucket: 'day', subject: kind, period: day };
-  const unpaidKey: CounterKey = { bucket: 'day-unpaid', subject: kind, period: day };
+  const hourKey: CounterTake = {
+    bucket: 'activate-owner',
+    subject: ownerId,
+    period: hourOf(now),
+    previous: previousHourOf(now),
+  };
+  const dayKey: CounterTake = { bucket: 'activate-owner-day', subject: ownerId, ...day };
+  const clubKey: CounterTake = { bucket: 'day', subject: kind, ...day };
+  const unpaidKey: CounterTake = { bucket: 'day-unpaid', subject: kind, ...day };
   if (ledger.count(hourKey) >= ACTIVATE_PER_HOUR) return { kind: 'limited', code: 'rate_limited' };
   if (ledger.count(dayKey) >= ACTIVATE_PER_DAY) return { kind: 'limited', code: 'rate_limited' };
   if (ledger.count(clubKey) >= limits.caps[kind]) {

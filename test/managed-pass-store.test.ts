@@ -888,11 +888,11 @@ describe('the activate counters block', () => {
     expect(counters(reg.driver)).toEqual([]);
   });
 
-  it('takes every counter once for an unpaid contract, and drops older periods', () => {
+  it('takes every counter once for an unpaid contract, and drops periods before the previous one', () => {
     const reg = registry();
     const owner = addOwner(reg);
-    fill(reg, { ...hour(owner.id), period: '2026-03-01T09' }, 3);
-    fill(reg, { ...unpaid('preconsume'), period: '2026-02-28' }, 9);
+    fill(reg, { ...hour(owner.id), period: '2026-03-01T08' }, 3);
+    fill(reg, { ...unpaid('preconsume'), period: '2026-02-27' }, 9);
     const limiter = counting();
     expect(take(reg, owner.id, limiter, 'preconsume')).toEqual({ kind: 'taken' });
     expect(limiter.allow).toHaveBeenCalledTimes(1);
@@ -1015,6 +1015,115 @@ describe('the activate counters block', () => {
       code: 'rate_limited',
     });
   });
+  // A request is charged to the period it arrived in, and may reach the counters only after a
+  // newer request has counted in the next period: the period it names must still be there.
+  const takeAt = (reg: Registry, ownerId: string, kind: 'activate' | 'preconsume', now: string) =>
+    reg.atomic(() =>
+      takeActivateCounters(
+        { ledger: reg.ledger, limits, unpaidAddressLimiter: counting() },
+        ownerId,
+        kind,
+        '203.0.113.7',
+        at(now),
+      ),
+    );
+  const periodsOf = (reg: Registry, bucket: string) =>
+    counters(reg.driver)
+      .filter((row) => row.bucket === bucket)
+      .map((row) => String(row.period));
+
+  it.each([
+    {
+      name: 'the contract hour',
+      bucket: 'activate-owner',
+      kind: 'activate',
+      code: 'rate_limited',
+      limit: (id: string): [CounterKey, number] => [hour(id), 6],
+      times: ['2026-03-01T10:59:59Z', '2026-03-01T11:00:01Z', '2026-03-01T12:00:01Z'],
+      kept: ['2026-03-01T11', '2026-03-01T12'],
+    },
+    {
+      name: 'the contract hour across a year end',
+      bucket: 'activate-owner',
+      kind: 'activate',
+      code: 'rate_limited',
+      limit: (id: string): [CounterKey, number] => [{ ...hour(id), period: '2026-12-31T23' }, 6],
+      times: ['2026-12-31T23:59:59Z', '2027-01-01T00:00:01Z', '2027-01-01T01:00:01Z'],
+      kept: ['2027-01-01T00', '2027-01-01T01'],
+    },
+    {
+      name: 'the contract day',
+      bucket: 'activate-owner-day',
+      kind: 'preconsume',
+      code: 'rate_limited',
+      limit: (id: string): [CounterKey, number] => [day(id), 24],
+      times: ['2026-03-01T23:59:59Z', '2026-03-02T00:00:01Z', '2026-03-03T00:00:01Z'],
+      kept: ['2026-03-02', '2026-03-03'],
+    },
+    {
+      name: 'the contract day across a month end',
+      bucket: 'activate-owner-day',
+      kind: 'activate',
+      code: 'rate_limited',
+      limit: (id: string): [CounterKey, number] => [{ ...day(id), period: '2026-02-28' }, 24],
+      times: ['2026-02-28T23:59:59Z', '2026-03-01T00:00:01Z', '2026-03-02T00:00:01Z'],
+      kept: ['2026-03-01', '2026-03-02'],
+    },
+    {
+      name: 'the club day cap of activate',
+      bucket: 'day',
+      kind: 'activate',
+      code: 'pass_verification_unavailable',
+      limit: (): [CounterKey, number] => [club('activate'), 450],
+      times: ['2026-03-01T23:59:59Z', '2026-03-02T00:00:01Z', '2026-03-03T00:00:01Z'],
+      kept: ['2026-03-02', '2026-03-03'],
+    },
+    {
+      name: 'the club day cap of the check before a consume, across a year end',
+      bucket: 'day',
+      kind: 'preconsume',
+      code: 'pass_verification_unavailable',
+      limit: (): [CounterKey, number] => [{ ...club('preconsume'), period: '2026-12-31' }, 225],
+      times: ['2026-12-31T23:59:59Z', '2027-01-01T00:00:01Z', '2027-01-02T00:00:01Z'],
+      kept: ['2027-01-01', '2027-01-02'],
+    },
+    {
+      name: 'the unpaid share of activate',
+      bucket: 'day-unpaid',
+      kind: 'activate',
+      code: 'pass_verification_unavailable',
+      limit: (): [CounterKey, number] => [unpaid('activate'), 300],
+      times: ['2026-03-01T23:59:59Z', '2026-03-02T00:00:01Z', '2026-03-03T00:00:01Z'],
+      kept: ['2026-03-02', '2026-03-03'],
+    },
+    {
+      name: 'the unpaid share of the check before a consume, across a month end',
+      bucket: 'day-unpaid',
+      kind: 'preconsume',
+      code: 'pass_verification_unavailable',
+      limit: (): [CounterKey, number] => [{ ...unpaid('preconsume'), period: '2026-02-28' }, 75],
+      times: ['2026-02-28T23:59:59Z', '2026-03-01T00:00:01Z', '2026-03-02T00:00:01Z'],
+      kept: ['2026-03-01', '2026-03-02'],
+    },
+  ] as const)(
+    'still refuses at $name a request from the period before, after the next period counted',
+    ({ bucket, kind, code, limit, times, kept }) => {
+      const [late, next, after] = times;
+      const reg = registry();
+      const x = addOwner(reg);
+      const y = addOwner(reg);
+      const [key, count] = limit(x.id);
+      fill(reg, key, count);
+      // Another contract counts in the next period: the cleanup runs.
+      expect(takeAt(reg, y.id, kind, next)).toEqual({ kind: 'taken' });
+      const before = counters(reg.driver);
+      expect(takeAt(reg, x.id, kind, late)).toEqual({ kind: 'limited', code });
+      expect(counters(reg.driver)).toEqual(before);
+      // Two periods on, the full one goes: the table stays bounded.
+      expect(takeAt(reg, y.id, kind, after)).toEqual({ kind: 'taken' });
+      expect(periodsOf(reg, bucket)).toEqual(kept);
+    },
+  );
 });
 
 describe('whole-contract deletion (detached rows)', () => {
@@ -1656,6 +1765,64 @@ describe('the activate route on a registry file', () => {
     expect(app.stub.calls).toHaveLength(0);
     expect(counters(app.driver)).toEqual([]);
     expect(passCount()).toBe(0);
+  });
+
+  /** Sends `who`'s purchase at `now` and holds it while its body uploads. */
+  async function heldSend(who: { token: string }, now: string) {
+    app.now = new Date(now);
+    const upload = heldUpload();
+    const reply = app.call('POST', '/passes/activate', {
+      token: who.token,
+      body: androidProof(TOKEN),
+      upload,
+    });
+    await upload.started;
+    return { upload, reply };
+  }
+
+  it('refuses a request from the hour its contract used up, after the next hour has counted', async () => {
+    const x = await routeOwner();
+    const y = await routeOwner();
+    answer({ state: 'pending' });
+    for (let minute = 50; minute < 56; minute += 1) {
+      app.now = new Date(`2026-09-09T10:${minute}:00.000Z`);
+      expect((await send(x, androidProof(TOKEN))).status).toBe(202);
+    }
+    const late = await heldSend(x, '2026-09-09T10:59:59.000Z');
+    app.now = new Date('2026-09-09T11:00:01.000Z');
+    expect((await send(y, androidProof(TOKEN_2))).status).toBe(202);
+    const calls = app.stub.calls.length;
+    const before = counters(app.driver);
+    late.upload.release();
+    const reply = await late.reply;
+    expect(reply.status).toBe(429);
+    expect(reply.json.error.code).toBe('rate_limited');
+    expect(app.stub.calls).toHaveLength(calls);
+    expect(counters(app.driver)).toEqual(before);
+  });
+
+  it('refuses a request from the day the unpaid share ran out, after the next day has counted', async () => {
+    const x = await routeOwner();
+    const y = await routeOwner();
+    answer({ state: 'pending' });
+    app.driver.run(
+      'INSERT INTO managed_pass_counters (bucket, subject, period, count) VALUES (?, ?, ?, ?)',
+      'day-unpaid',
+      'activate',
+      '2026-09-09',
+      300,
+    );
+    const late = await heldSend(x, '2026-09-09T23:59:59.000Z');
+    app.now = new Date('2026-09-10T00:00:01.000Z');
+    expect((await send(y, androidProof(TOKEN_2))).status).toBe(202);
+    const calls = app.stub.calls.length;
+    const before = counters(app.driver);
+    late.upload.release();
+    const reply = await late.reply;
+    expect(reply.status).toBe(503);
+    expect(reply.json.error.code).toBe('pass_verification_unavailable');
+    expect(app.stub.calls).toHaveLength(calls);
+    expect(counters(app.driver)).toEqual(before);
   });
 
   it('never prints a proof, token, transaction id or order id', async () => {

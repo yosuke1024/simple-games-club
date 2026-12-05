@@ -493,8 +493,9 @@ the last verified answer was acted on, re-check bookkeeping (nothing acts on it 
 the store reference sealed with AES-GCM (the applied proof's Apple transaction id or
 the Play token), and, when remote-signaling returned a Google order id, a keyed hash
 of it. Per contract: the binding value. Counters: bucket, contract id or call kind,
-hour or day and count; a count deletes its bucket's older periods. Marks: kind, pass
-or contract, time.
+hour or day and count; a count keeps its bucket's current and previous period and
+deletes older ones, so a request that arrived just before the hour or the UTC day
+turned is still charged against its own period. Marks: kind, pass or contract, time.
 
 Never stored and never logged: the signed transaction; a purchase token, transaction
 id or order id in clear; the payload's `appAccountToken` (only the club's own
@@ -540,9 +541,10 @@ A kept row keeps its id, platform, environment, product, state, times, interval,
 acknowledgement, re-check failures and its pass marks; it loses its contract, sealed
 reference, order-key hash and next re-check. The contract's binding and its
 `force_lowered` mark are deleted, so nothing in a kept row says whose it was.
-Counter rows that name the contract are left until the next count in a later period
-of their bucket. The statistics keep counting the rows. A refund found later on a
-kept row only changes its state and the time it was last verified; no expiry moves.
+Counter rows that name the contract are left until a count in their bucket two
+periods later (a count keeps the current and the previous period). The statistics
+keep counting the rows. A refund found later on a kept row only changes its state
+and the time it was last verified; no expiry moves.
 
 When another contract sends such a purchase again, an Android purchase is answered
 from the ledger with 409 `pass_bound_elsewhere`, `appliedElsewhere: true`; an iOS

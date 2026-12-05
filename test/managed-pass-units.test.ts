@@ -18,6 +18,8 @@ import {
   parseProof,
   passBinding,
   passSettingsFrom,
+  previousDayOf,
+  previousHourOf,
   refundPlan,
   UNPAID_CAPS,
   type AppliedPassRow,
@@ -83,6 +85,34 @@ describe('addUtcMonths', () => {
     const now = new Date('2026-03-01T07:08:09.010Z');
     expect(dayOf(now)).toBe('2026-03-01');
     expect(hourOf(now)).toBe('2026-03-01T07');
+  });
+
+  it('names the period before, across midnight, a month end, a leap day and a year end', () => {
+    expect(previousHourOf(new Date('2026-03-01T07:08:09.010Z'))).toBe('2026-03-01T06');
+    expect(previousHourOf(new Date('2026-03-01T00:00:00.000Z'))).toBe('2026-02-28T23');
+    expect(previousHourOf(new Date('2026-03-01T00:59:59.999Z'))).toBe('2026-02-28T23');
+    expect(previousHourOf(new Date('2027-01-01T00:30:00.000Z'))).toBe('2026-12-31T23');
+    expect(previousDayOf(new Date('2026-03-31T23:59:59.999Z'))).toBe('2026-03-30');
+    expect(previousDayOf(new Date('2026-05-01T00:00:00.000Z'))).toBe('2026-04-30');
+    expect(previousDayOf(new Date('2026-03-01T12:00:00.000Z'))).toBe('2026-02-28');
+    expect(previousDayOf(new Date('2028-03-01T00:00:00.000Z'))).toBe('2028-02-29');
+    expect(previousDayOf(new Date('2028-02-29T23:59:59.999Z'))).toBe('2028-02-28');
+    expect(previousDayOf(new Date('2027-01-01T00:00:00.000Z'))).toBe('2026-12-31');
+  });
+
+  it('names the period before in UTC whatever the host’s time zone', () => {
+    const zone = process.env.TZ;
+    process.env.TZ = 'Pacific/Kiritimati';
+    try {
+      // Set here, not trusted from the host: 23:30 UTC on 31 December is already 1 January there.
+      const late = new Date('2026-12-31T23:30:00.000Z');
+      expect(late.getDate()).toBe(1);
+      expect(previousDayOf(late)).toBe('2026-12-30');
+      expect(previousHourOf(late)).toBe('2026-12-31T22');
+    } finally {
+      if (zone === undefined) delete process.env.TZ;
+      else process.env.TZ = zone;
+    }
   });
 });
 
