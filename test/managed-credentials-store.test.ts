@@ -246,6 +246,7 @@ describe('managed owner credential recovery', () => {
       describe: async () => tenant.describe(),
       rekeyOwner: async (_id, key) => tenant.rekeyOwner(key),
       authorizeOwner: async (_id, token, key) => tenant.authorizeOwner(token, key),
+      admits: async (_id, requestId, now) => tenant.approvalAdmits(requestId, now),
       request: async (_id, input, key) => tenant.handle(input, key),
     };
     const api = createManagedApi({
@@ -309,6 +310,7 @@ describe('managed owner credential recovery', () => {
         tenant.rekeyOwner(key);
       },
       authorizeOwner: async (_id, token, key) => tenant.authorizeOwner(token, key),
+      admits: async (_id, requestId, now) => tenant.approvalAdmits(requestId, now),
       request: async (_id, input, key) => tenant.handle(input, key),
     };
     const api = createManagedApi({

@@ -102,6 +102,9 @@ function harness(onDescribe?: (snapshot: ManagedMetadata) => Promise<ManagedMeta
       throw new Error('unused');
     },
     authorizeOwner: async (_id, token) => token === 'owner-token',
+    admits: async () => {
+      throw new Error('unused');
+    },
     describe: async () => {
       const snapshot = structuredClone(model.metadata);
       return onDescribe === undefined ? snapshot : onDescribe(snapshot);
