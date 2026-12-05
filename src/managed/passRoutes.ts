@@ -1,23 +1,45 @@
 /**
- * The pass routes' synchronous blocks (managed-clubs.md「パスの API」, §9). Each body expects to
- * run inside one `atomic` call opened by its route, contains no `await`, and returns a result
- * value instead of throwing: a throw would roll back the whole block, including a revoke that
- * must stay. The route maps the result to its answer only after `atomic` has returned.
+ * The pass routes (managed-clubs.md「パスの API」, §9) and their synchronous blocks. Each block
+ * expects to run inside one `atomic` call opened by its route, contains no `await`, and returns a
+ * result value instead of throwing: a throw would roll back the whole block, including a revoke
+ * that must stay. The route maps the result to its answer only after `atomic` has returned.
  */
+import type { ApiRequest, ApiResponse } from '../http/api.js';
+import type { JsonObject } from '../http/body.js';
+import { ApiError } from '../http/errors.js';
+import type { ManagedConfig } from './api.js';
+import { active } from './floor.js';
 import {
   ACTIVATE_PER_DAY,
   ACTIVATE_PER_HOUR,
   addUtcMonths,
   addressKey,
+  candidateId,
   dayOf,
   firstCheck,
   hourOf,
+  orderKey,
+  PASS_BODY_BYTES,
+  parseProof,
+  passBinding,
   refundPlan,
   type PassCaps,
+  type PassProof,
+  type PassSettings,
 } from './pass.js';
-import type { CounterKey, PassLedger } from './passLedger.js';
-import type { PassAnswer } from './passVerifier.js';
-import type { ManagedStore } from './store.js';
+import type { Atomic, CounterKey, PassLedger, PassRow } from './passLedger.js';
+import {
+  callVerifier,
+  openReference,
+  sealReference,
+  type PassAnswer,
+  type PassFetch,
+  type PassVerifierRequest,
+  type VerifierExpectation,
+  type VerifierOutcome,
+} from './passVerifier.js';
+import type { ManagedOwner, ManagedStore } from './store.js';
+import type { ManagedTransport } from './tenant.js';
 
 export interface PassBlockDeps {
   store: ManagedStore;
@@ -202,4 +224,286 @@ export function takeActivateCounters(
   }
   ledger.takeCounters(unpaid ? [hourKey, dayKey, clubKey, unpaidKey] : [hourKey, dayKey, clubKey]);
   return { kind: 'taken' };
+}
+
+// ---------------------------------------------------------------------------------------------
+// Routes
+// ---------------------------------------------------------------------------------------------
+
+/** `GET /owner`'s `owner`. */
+export interface OwnerShape {
+  id: string;
+  plan: ManagedOwner['plan'];
+  validUntil: string | null;
+  status: 'active' | 'expired';
+}
+
+/**
+ * What a pass route is handed: the service's parts, and the request's own helpers from the
+ * managed API (its authentication, its re-read of the owner key after an await, its body reader
+ * and its answer). Built in `api.ts`, so the routes never grow a check of their own beside them.
+ */
+export interface PassContext {
+  store: ManagedStore;
+  ledger: PassLedger;
+  settings: PassSettings;
+  verifier: PassFetch | null;
+  config: ManagedConfig;
+  transport: ManagedTransport;
+  withClubMutation: <T>(clubId: string, action: () => Promise<T>) => Promise<T>;
+  atomic: Atomic;
+  unpaidAddressLimiter: AddressLimiter;
+  request: ApiRequest;
+  json(status: number, body: unknown): ApiResponse;
+  ownerAuth(): ManagedOwner;
+  ownerAfterAwait(id: string): ManagedOwner;
+  ownerSpace(id: string): Promise<Record<string, unknown>>;
+  ownerShape(owner: ManagedOwner): OwnerShape;
+  adminAuth(): void;
+  /** Marks the body as read (so it is not drained again) and reads it as one JSON object. */
+  readBody(limit: number): Promise<JsonObject>;
+}
+
+const passesDisabled = (): ApiError =>
+  new ApiError(404, 'passes_disabled', 'this service does not verify passes');
+const purchaseInvalid = (): ApiError =>
+  new ApiError(400, 'purchase_invalid', 'the proof is not a purchase of the pass');
+const passRevoked = (): ApiError =>
+  new ApiError(409, 'pass_revoked', 'the purchase was refunded or revoked');
+const passUnbound = (): ApiError =>
+  new ApiError(409, 'pass_unbound', 'the purchase carries no binding value');
+const boundElsewhere = (appliedElsewhere: boolean): ApiError =>
+  new ApiError(409, 'pass_bound_elsewhere', 'the purchase belongs to another contract', {
+    appliedElsewhere,
+  });
+const verificationUnavailable = (): ApiError =>
+  new ApiError(503, 'pass_verification_unavailable', 'the purchase cannot be verified now');
+const attemptsLimited = (): ApiError =>
+  new ApiError(429, 'rate_limited', 'too many verification attempts; try again later');
+
+/** Only the passes' own fields: never the sealed reference, the order key, marks or checks. */
+const passItem = (row: PassRow) => ({
+  id: row.id,
+  platform: row.platform,
+  environment: row.environment,
+  productId: row.productId,
+  state: row.state,
+  purchasedAt: row.purchasedAt,
+  appliedAt: row.appliedAt,
+  startsAt: row.startsAt,
+  endsAt: row.endsAt,
+});
+
+/**
+ * `GET /passes`. The binding is derived from the owner id and stored the first time it is asked
+ * for, so the value the app hands the store and the value the apply block compares are one.
+ */
+export function getPasses(ctx: PassContext): ApiResponse {
+  const { ledger, settings, request } = ctx;
+  const owner = ctx.ownerAuth();
+  const passes = (): ReturnType<typeof passItem>[] => ledger.passesOf(owner.id).map(passItem);
+  if (!settings.enabled) {
+    return ctx.json(200, {
+      v: 1,
+      enabled: false,
+      sales: null,
+      purchasable: false,
+      products: null,
+      binding: null,
+      passes: passes(),
+      owner: ctx.ownerShape(owner),
+    });
+  }
+  let binding = ledger.bindingOf(owner.id);
+  if (binding === null) {
+    const derived = passBinding(ctx.config.secret, owner.id);
+    ctx.atomic(() => ledger.saveBinding(derived, owner.id));
+    binding = ledger.bindingOf(owner.id);
+  }
+  // Only steers the app: a verified payment is never refused for the time left.
+  const purchasable =
+    settings.sales === 'open' &&
+    (owner.plan === 'trial' ||
+      !active(owner, request.now) ||
+      (owner.validUntil !== null &&
+        owner.validUntil <= addUtcMonths(request.now.toISOString(), 12)));
+  return ctx.json(200, {
+    v: 1,
+    enabled: true,
+    sales: settings.sales,
+    purchasable,
+    products: { ios: settings.products.ios, android: settings.products.android },
+    binding,
+    passes: passes(),
+    owner: ctx.ownerShape(owner),
+  });
+}
+
+/** The verification service's failures, as the app reads them (managed-clubs.md「パスの API」). */
+function failure(outcome: Exclude<VerifierOutcome, { kind: 'answer' }>): ApiError {
+  if (outcome.kind === 'product') {
+    // A configuration mismatch between the two services, not a bad purchase.
+    console.error('pass verifier answered another product');
+    return verificationUnavailable();
+  }
+  if (outcome.kind === 'transport') return verificationUnavailable();
+  switch (outcome.code) {
+    case 'purchase-invalid':
+    case 'purchase-not-found':
+      return purchaseInvalid();
+    case 'budget':
+    case 'purchase-unavailable':
+      return verificationUnavailable();
+    default:
+      // One of the service's fixed codes, never text from its answer.
+      console.error(`pass verification refused: ${outcome.code}`);
+      return verificationUnavailable();
+  }
+}
+
+/**
+ * The ledger's answer to a proof, before anything is counted or asked: a purchase already on this
+ * contract, a refunded one, and an Android purchase on another contract are answered from the
+ * rows. An iOS row is used only when it is this contract's own, so a forged payload naming
+ * another contract's transaction learns nothing the store would not tell it.
+ */
+async function lightPath(
+  ctx: PassContext,
+  owner: ManagedOwner,
+  proof: PassProof,
+  sealingSecret: string,
+  products: Readonly<Record<'ios' | 'android', string>>,
+): Promise<'already-applied' | null> {
+  const { ledger, request } = ctx;
+  if (proof.platform === 'android') {
+    const rows = (['production', 'test'] as const)
+      .map((environment) =>
+        ledger.pass(candidateId('android', environment, products.android, proof.purchaseToken)),
+      )
+      .filter((row): row is PassRow => row !== null);
+    if (rows.some((row) => row.state === 'revoked')) throw passRevoked();
+    // The check before a consume always asks the store: what it answers decides the consume.
+    if (proof.preconsume) return null;
+    if (rows.some((row) => row.ownerId === owner.id)) return 'already-applied';
+    if (rows.length > 0) throw boundElsewhere(true);
+    return null;
+  }
+  const id = candidateId(
+    'ios',
+    proof.apple.environment,
+    products.ios,
+    proof.apple.originalTransactionId,
+  );
+  const row = ledger.pass(id);
+  if (row === null || row.ownerId !== owner.id) return null;
+  if (row.state === 'revoked') throw passRevoked();
+  let reference: string | null = null;
+  try {
+    if (row.referenceSealed === null) throw new Error('no sealed reference');
+    reference = await openReference(row.referenceSealed, id, sealingSecret);
+  } catch {
+    console.error('pass reference could not be opened');
+  }
+  const result = ctx.atomic(() =>
+    lightPathBody(ctx, owner.id, id, reference, proof.apple.transactionId, request.now),
+  );
+  if (result.kind === 'changed') return null;
+  ctx.ownerAfterAwait(owner.id);
+  return 'already-applied';
+}
+
+/**
+ * `POST /passes/activate`: a store purchase applied to this contract. Every unit an attempt costs
+ * is taken before the verification service is asked and is never handed back, whatever it
+ * answers. The owner key is read again once the body has arrived, and again before anything is
+ * applied or any contract data is returned, so a key replaced meanwhile applies nothing.
+ */
+export async function activatePass(ctx: PassContext): Promise<ApiResponse> {
+  const { ledger, settings, request, verifier } = ctx;
+  const owner = ctx.ownerAuth();
+  if (!settings.enabled || verifier === null) throw passesDisabled();
+  const input = await ctx.readBody(PASS_BODY_BYTES);
+  const proof = parseProof(input, { allowPreconsume: true });
+  ctx.ownerAfterAwait(owner.id);
+  const now = request.now;
+  const answer = async (result: 'applied' | 'already-applied'): Promise<ApiResponse> =>
+    ctx.json(200, { v: 1, result, ...(await ctx.ownerSpace(owner.id)) });
+
+  if ((await lightPath(ctx, owner, proof, settings.sealingSecret, settings.products)) !== null) {
+    return answer('already-applied');
+  }
+
+  const kind = proof.platform === 'android' && proof.preconsume ? 'preconsume' : 'activate';
+  const counted = ctx.atomic(() =>
+    takeActivateCounters(
+      { ledger, limits: settings.limits, unpaidAddressLimiter: ctx.unpaidAddressLimiter },
+      owner.id,
+      kind,
+      request.clientIp,
+      now,
+    ),
+  );
+  if (counted.kind === 'limited') {
+    throw counted.code === 'rate_limited' ? attemptsLimited() : verificationUnavailable();
+  }
+
+  // Sent again from the parsed fields, so nothing the service does not know (preconsume) travels.
+  const call: PassVerifierRequest =
+    proof.platform === 'ios'
+      ? {
+          v: 1,
+          kind,
+          proof: { platform: 'ios', signedTransaction: proof.signedTransaction },
+        }
+      : { v: 1, kind, proof: { platform: 'android', purchaseToken: proof.purchaseToken } };
+  const expected: VerifierExpectation =
+    proof.platform === 'ios'
+      ? {
+          platform: 'ios',
+          productId: settings.products.ios,
+          reference: proof.apple.transactionId,
+          idReference: proof.apple.originalTransactionId,
+        }
+      : {
+          platform: 'android',
+          productId: settings.products.android,
+          reference: proof.purchaseToken,
+          idReference: proof.purchaseToken,
+        };
+  const outcome = await callVerifier(
+    verifier,
+    { target: settings.target, secret: settings.secret },
+    call,
+    expected,
+  );
+  if (outcome.kind !== 'answer') throw failure(outcome);
+  const v = outcome.v;
+  // Before the state: a refused test purchase writes nothing, not even a refund.
+  if (v.environment === 'test' && !settings.testPurchases) throw purchaseInvalid();
+  const order = v.orderId === null ? null : orderKey(settings.sealingSecret, v.orderId);
+  if (v.state === 'refunded') {
+    // Before any binding check: a refund is a fact about the purchase, whoever sent it.
+    ctx.atomic(() => revokeBody(ctx, v, order, now));
+    throw passRevoked();
+  }
+  // Nothing about a pending purchase is kept; the attempt stays counted.
+  if (v.state === 'pending') return ctx.json(202, { v: 1, result: 'pending' });
+
+  const sealed = await sealReference(v.reference, v.id, settings.sealingSecret);
+  ctx.ownerAfterAwait(owner.id);
+  const applied = ctx.atomic(() => applyBody(ctx, owner.id, v, sealed, order, now));
+  switch (applied.kind) {
+    case 'applied':
+    case 'already-applied':
+      return answer(applied.kind);
+    case 'revoked':
+      throw passRevoked();
+    case 'unbound':
+      throw passUnbound();
+    case 'bound-elsewhere':
+      throw boundElsewhere(applied.appliedElsewhere);
+    case 'gone':
+      // The same answer as a key that no longer authenticates: the contract is simply gone.
+      throw new ApiError(401, 'unauthorized', 'a valid owner access key is required');
+  }
 }

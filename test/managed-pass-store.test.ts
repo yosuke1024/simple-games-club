@@ -10,15 +10,19 @@ import { DatabaseSync } from 'node:sqlite';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { openDatabase, type NodeDatabase } from '../src/db/database.js';
 import type { SqlDriver } from '../src/db/driver.js';
+import type { ApiRequest } from '../src/http/api.js';
+import { createManagedApi } from '../src/managed/api.js';
 import { nodeAtomic } from '../src/managed/node.js';
 import {
   candidateId,
   capsFor,
+  orderKey,
   passBinding,
+  passSettingsFrom,
   type PassEnvironment,
   type PassPlatform,
 } from '../src/managed/pass.js';
-import { PassLedger, type CounterKey } from '../src/managed/passLedger.js';
+import { PassLedger, type Atomic, type CounterKey } from '../src/managed/passLedger.js';
 import {
   applyBody,
   lightPathBody,
@@ -28,6 +32,14 @@ import {
 } from '../src/managed/passRoutes.js';
 import type { PassAnswer } from '../src/managed/passVerifier.js';
 import { ManagedStore, type ManagedOwner } from '../src/managed/store.js';
+import {
+  MANAGED_ADMIN_KEY,
+  MANAGED_SECRET,
+  PASS_SEALING_SECRET,
+  passVars,
+  type Reply,
+} from './helpers.js';
+import { appleProof, ok, startPassStub, type AnswerFields, type PassStub } from './passStub.js';
 
 // Every proof, token and id below is fabricated; none was ever a real purchase.
 const SECRET = 'managed-pass-store-test-secret-0123456789';
@@ -1066,5 +1078,487 @@ describe('operator reads', () => {
     ).toBe(1);
     expect(reg.ledger.ownerByBinding(bindingOf(owner))).toBe(owner.id);
     expect(reg.ledger.ownerByBinding(bindingOf(owner).replace(/[0-9A-F]/, 'X'))).toBeNull();
+  });
+});
+
+// ---------------------------------------------------------------------------------------------
+// The same blocks behind the route: the managed service on a registry file, called in process so
+// a test can hold the verification service, interleave requests, and open the file itself.
+// ---------------------------------------------------------------------------------------------
+
+const ORDER = 'GPA.0000-0000-0000-00001';
+
+interface RouteApp {
+  stub: PassStub;
+  registryPath: string;
+  /** The registry connection the routes use, through a driver a test can make fail. */
+  driver: SqlDriver;
+  deps: PassBlockDeps;
+  /** A block opened by the test itself, which `beforeBlocks` does not see. */
+  block: Atomic;
+  now: Date;
+  /** While set, a `run` statement it matches throws, as a failed write would. */
+  failRuns: RegExp | null;
+  /**
+   * One entry per block the routes open from now on, in order: a function runs just before that
+   * block, outside any transaction — the moment between a route's last await and its block.
+   */
+  beforeBlocks: Array<(() => void) | null>;
+  call(
+    method: string,
+    path: string,
+    init?: { token?: string; body?: unknown; ip?: string; upload?: Upload },
+  ): Promise<{ status: number; json: Reply['json'] }>;
+  close(): Promise<void>;
+}
+
+/** A body whose bytes arrive only after `release`; `started` resolves once it is being read. */
+interface Upload {
+  started: Promise<void>;
+  release(): void;
+  read(): Promise<void>;
+}
+
+function heldUpload(): Upload {
+  let started = (): void => {};
+  let release = (): void => {};
+  const startedPromise = new Promise<void>((resolve) => {
+    started = resolve;
+  });
+  const released = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  return {
+    started: startedPromise,
+    release,
+    async read() {
+      started();
+      await released;
+    },
+  };
+}
+
+/**
+ * The managed API with the same parts `createNodeManaged` gives it, built here so a test can
+ * reach the registry driver and the moment before each block. Tenants are never reached: these
+ * contracts open no club.
+ */
+async function routeApp(): Promise<RouteApp> {
+  const stub = await startPassStub();
+  const dataDir = mkdtempSync(join(dir, 'app-'));
+  const managed = { secret: MANAGED_SECRET, adminKey: MANAGED_ADMIN_KEY, corsOrigins: [] };
+  const registryFile = join(dataDir, 'directory.sqlite');
+  const { db } = open(registryFile);
+  const driver: SqlDriver = {
+    exec: (script) => db.driver.exec(script),
+    run: (sql, ...params) => {
+      if (app.failRuns?.test(sql)) throw new Error('write failed');
+      return db.driver.run(sql, ...params);
+    },
+    get: (sql, ...params) => db.driver.get(sql, ...params),
+    all: (sql, ...params) => db.driver.all(sql, ...params),
+  };
+  const base = nodeAtomic(driver);
+  const atomic: Atomic = (fn) => {
+    const before = app.beforeBlocks.shift();
+    if (before) before();
+    return base(fn);
+  };
+  const store = new ManagedStore(driver);
+  const ledger = new PassLedger(driver, atomic);
+  const settings = passSettingsFrom(
+    { ...passVars({ stub }), CLUB_PASS_VERIFICATION_URL: stub.url },
+    managed,
+    false,
+  );
+  const unreachable = (): never => {
+    throw new Error('no tenant in these tests');
+  };
+  const api = createManagedApi({
+    store,
+    config: managed,
+    passes: { ledger, settings, verifier: (url, init) => globalThis.fetch(url, init) },
+    transport: {
+      initialize: async () => unreachable(),
+      connect: async () => unreachable(),
+      describe: async () => unreachable(),
+      rekeyOwner: async () => unreachable(),
+      authorizeOwner: async () => unreachable(),
+      admits: async () => unreachable(),
+      request: async () => unreachable(),
+    },
+  });
+  const app: RouteApp = {
+    stub,
+    registryPath: registryFile,
+    driver,
+    deps: { store, ledger },
+    block: base,
+    now: new Date('2026-09-09T09:00:00.000Z'),
+    failRuns: null,
+    beforeBlocks: [],
+    async call(method, path, init = {}) {
+      const bytes =
+        init.body === undefined
+          ? new Uint8Array(0)
+          : new TextEncoder().encode(JSON.stringify(init.body));
+      const headers: Record<string, string> = {};
+      if (init.token !== undefined) headers.authorization = `Bearer ${init.token}`;
+      const upload = init.upload;
+      const request: ApiRequest = {
+        method,
+        url: new URL(`http://club.test/api/v1/managed${path}`),
+        header: (name) => headers[name],
+        body: {
+          contentLength: String(bytes.byteLength),
+          contentType: init.body === undefined ? undefined : 'application/json',
+          async *chunks() {
+            if (upload !== undefined) await upload.read();
+            if (bytes.byteLength > 0) yield bytes;
+          },
+        },
+        clientIp: init.ip ?? '192.0.2.1',
+        origin: 'http://club.test',
+        now: new Date(app.now),
+      };
+      const response = await api.handle(request);
+      return {
+        status: response.status,
+        json: response.body === null ? {} : (JSON.parse(response.body) as Reply['json']),
+      };
+    },
+    async close() {
+      await stub.close();
+    },
+  };
+  return app;
+}
+
+describe('the activate route on a registry file', () => {
+  let app: RouteApp;
+  let serial = 0;
+  let address = 0;
+
+  beforeEach(async () => {
+    app = await routeApp();
+  });
+  afterEach(async () => {
+    await app.close();
+    expect(app.stub.problems).toEqual([]);
+  });
+
+  async function routeOwner(): Promise<{ id: string; token: string; binding: string }> {
+    serial += 1;
+    const created = await app.call('POST', '/admin/owners', {
+      token: MANAGED_ADMIN_KEY,
+      body: { reference: `route_owner_${serial}`, plan: 'trial', validUntil: null },
+    });
+    expect(created.status).toBe(201);
+    const token = String(created.json.ownerToken);
+    const passes = await app.call('GET', '/passes', { token });
+    expect(passes.status).toBe(200);
+    return { id: String(created.json.owner.id), token, binding: String(passes.json.binding) };
+  }
+
+  const send = (who: { token: string }, body: unknown, ip?: string) => {
+    address += 1;
+    return app.call('POST', '/passes/activate', {
+      token: who.token,
+      body,
+      ip: ip ?? `198.51.100.${address % 250}`,
+    });
+  };
+  const androidProof = (token: string, preconsume = false) =>
+    preconsume
+      ? { platform: 'android', purchaseToken: token, preconsume: true }
+      : { platform: 'android', purchaseToken: token };
+  const answer = (fields: AnswerFields) => app.stub.respond((call) => ok(call, fields));
+  const ownerOf = async (who: { token: string }) =>
+    (await app.call('GET', '/owner', { token: who.token })).json.owner as {
+      plan: string;
+      validUntil: string | null;
+    };
+  const passRows = async (who: { token: string }) =>
+    (await app.call('GET', '/passes', { token: who.token })).json.passes as Array<
+      Record<string, string>
+    >;
+
+  it('applies one purchase sent twice at once exactly once', async () => {
+    const who = await routeOwner();
+    answer({ binding: who.binding });
+    app.stub.hold();
+    const both = [send(who, androidProof(TOKEN)), send(who, androidProof(TOKEN))];
+    await app.stub.waitForCalls(2);
+    app.stub.release();
+    const replies = await Promise.all(both);
+    expect(replies.map((reply) => reply.status)).toEqual([200, 200]);
+    expect(replies.map((reply) => reply.json.result).sort()).toEqual([
+      'already-applied',
+      'applied',
+    ]);
+    expect(await passRows(who)).toHaveLength(1);
+    expect((await ownerOf(who)).validUntil).toBe('2027-09-09T09:00:00.000Z');
+  });
+
+  it('stacks two purchases sent at once on one contract', async () => {
+    const who = await routeOwner();
+    answer({ binding: who.binding });
+    app.stub.hold();
+    const both = [send(who, androidProof(TOKEN)), send(who, androidProof(TOKEN_2))];
+    await app.stub.waitForCalls(2);
+    app.stub.release();
+    expect((await Promise.all(both)).map((reply) => reply.json.result)).toEqual([
+      'applied',
+      'applied',
+    ]);
+    expect((await passRows(who)).map((row) => [row.startsAt, row.endsAt])).toEqual([
+      ['2026-09-09T09:00:00.000Z', '2027-09-09T09:00:00.000Z'],
+      ['2027-09-09T09:00:00.000Z', '2028-09-09T09:00:00.000Z'],
+    ]);
+    expect((await ownerOf(who)).validUntil).toBe('2028-09-09T09:00:00.000Z');
+  });
+
+  it('takes the counters before the call: seven at once, six reach the service', async () => {
+    const who = await routeOwner();
+    answer({ binding: who.binding });
+    app.now = new Date('2026-09-09T08:00:00.000Z');
+    expect((await send(who, androidProof(TOKEN))).json.result).toBe('applied');
+    app.now = new Date('2026-09-09T09:00:00.000Z');
+    answer({ state: 'pending' });
+    app.stub.hold();
+    const before = app.stub.calls.length;
+    const seven = Array.from({ length: 7 }, () => send(who, androidProof(TOKEN_2)));
+    await app.stub.waitForCalls(before + 6);
+    // Give the seventh every chance to reach the service too, if it could.
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    app.stub.release();
+    const statuses = (await Promise.all(seven)).map((reply) => reply.status).sort();
+    expect(statuses).toEqual([202, 202, 202, 202, 202, 202, 429]);
+    expect(app.stub.calls.length - before).toBe(6);
+  });
+
+  it('keeps the revoke of a refund found by the check before a consume (result values)', async () => {
+    const who = await routeOwner();
+    answer({ binding: who.binding });
+    expect((await send(who, androidProof(TOKEN))).json.result).toBe('applied');
+    app.now = new Date('2026-10-09T09:00:00.000Z');
+    answer({ binding: who.binding, state: 'refunded', orderId: ORDER });
+    const reply = await send(who, androidProof(TOKEN, true));
+    expect(reply.status).toBe(409);
+    expect(reply.json.error.code).toBe('pass_revoked');
+    expect((await passRows(who))[0]).toMatchObject({ state: 'revoked' });
+    // The unexpired part was subtracted: the contract now ends when the refund was found.
+    expect(await ownerOf(who)).toMatchObject({
+      plan: 'basic',
+      validUntil: '2026-10-09T09:00:00.000Z',
+    });
+  });
+
+  it('refuses a deleted contract’s purchases sent again by another contract (option A)', async () => {
+    const x = await routeOwner();
+    const y = await routeOwner();
+    const signed = appleProof({ otid: OTID, tid: TID });
+    const iosProof = { platform: 'ios', signedTransaction: signed };
+    answer({ binding: x.binding, orderId: null });
+    expect((await send(x, iosProof)).json.result).toBe('applied');
+    answer({ binding: x.binding, orderId: ORDER });
+    expect((await send(x, androidProof(TOKEN))).json.result).toBe('applied');
+    expect((await send(x, androidProof(TOKEN_3))).json.result).toBe('applied');
+    answer({ binding: x.binding, orderId: ORDER, state: 'refunded' });
+    expect((await send(x, androidProof(TOKEN_3, true))).status).toBe(409);
+
+    // The runbook's option-A statements, then the removal of the contract.
+    const sqlite = new DatabaseSync(app.registryPath);
+    sqlite.exec('PRAGMA foreign_keys = ON');
+    sqlite.exec('BEGIN IMMEDIATE');
+    const owner = x.id;
+    sqlite
+      .prepare(
+        `UPDATE managed_passes
+           SET owner_id = NULL, reference_sealed = NULL, order_key = NULL, next_check = NULL
+         WHERE owner_id = :owner`,
+      )
+      .run({ owner });
+    sqlite.prepare('DELETE FROM managed_pass_marks WHERE owner_id = :owner').run({ owner });
+    sqlite.prepare('DELETE FROM managed_pass_bindings WHERE owner_id = :owner').run({ owner });
+    sqlite.prepare('DELETE FROM managed_clubs WHERE owner_id = :owner').run({ owner });
+    sqlite.prepare('DELETE FROM managed_owners WHERE id = :owner').run({ owner });
+    sqlite.exec('COMMIT');
+    sqlite.close();
+
+    // The store answers as it would: purchased, under x's old binding.
+    answer({ binding: x.binding, orderId: ORDER });
+    const before = app.stub.calls.length;
+    const onAndroid = await send(y, androidProof(TOKEN));
+    expect(onAndroid.status).toBe(409);
+    expect(onAndroid.json.error).toMatchObject({
+      code: 'pass_bound_elsewhere',
+      appliedElsewhere: true,
+    });
+    expect(app.stub.calls.length).toBe(before);
+    answer({ binding: x.binding, orderId: null });
+    const onIos = await send(y, iosProof);
+    expect(onIos.status).toBe(409);
+    expect(onIos.json.error).toMatchObject({
+      code: 'pass_bound_elsewhere',
+      appliedElsewhere: true,
+    });
+    expect(app.stub.calls.length).toBe(before + 1);
+    const revoked = await send(y, androidProof(TOKEN_3));
+    expect(revoked.status).toBe(409);
+    expect(revoked.json.error.code).toBe('pass_revoked');
+    expect(app.stub.calls.length).toBe(before + 1);
+    expect(await passRows(y)).toEqual([]);
+    expect(await ownerOf(y)).toMatchObject({ plan: 'trial', validUntil: null });
+  });
+
+  const iosProof = (tid = TID) => ({
+    platform: 'ios',
+    signedTransaction: appleProof({ otid: OTID, tid }),
+  });
+  const iosId = candidateId('ios', 'production', PRODUCT, OTID);
+  const passCount = () =>
+    Number(app.driver.get('SELECT COUNT(*) AS n FROM managed_passes')?.n ?? -1);
+
+  it('marks one other transaction once over two sends of an applied iOS purchase', async () => {
+    const who = await routeOwner();
+    answer({ binding: who.binding });
+    expect((await send(who, iosProof())).json.result).toBe('applied');
+    for (let i = 0; i < 2; i += 1) {
+      expect((await send(who, iosProof('2000000000000003'))).json.result).toBe('already-applied');
+    }
+    expect(app.stub.calls).toHaveLength(1);
+    expect(
+      app.driver.all('SELECT kind, pass_id, owner_id FROM managed_pass_marks ORDER BY seq'),
+    ).toEqual([{ kind: 'transaction_differs', pass_id: iosId, owner_id: null }]);
+  });
+
+  it('goes on to the service when a refund revokes the iOS row while its reference is opened', async () => {
+    const who = await routeOwner();
+    answer({ binding: who.binding });
+    expect((await send(who, iosProof())).json.result).toBe('applied');
+    // The refund lands after the route read the row and opened its reference, before its block.
+    app.beforeBlocks = [
+      () => app.block(() => revokeBody(app.deps, iosId, null, new Date(app.now))),
+    ];
+    const reply = await send(who, iosProof());
+    expect(app.beforeBlocks).toEqual([]);
+    // Not answered from a ledger that changed: the service is asked, and the revoke stands.
+    expect(app.stub.calls).toHaveLength(2);
+    expect(reply.status).toBe(409);
+    expect(reply.json.error.code).toBe('pass_revoked');
+  });
+
+  it('answers 401 for a contract deleted just before the apply block, and applies nothing', async () => {
+    const who = await routeOwner();
+    answer({ binding: who.binding });
+    const deleteContract = () => {
+      for (const sql of [
+        'DELETE FROM managed_pass_marks WHERE owner_id = ?',
+        'DELETE FROM managed_pass_bindings WHERE owner_id = ?',
+        'DELETE FROM managed_clubs WHERE owner_id = ?',
+        'DELETE FROM managed_owners WHERE id = ?',
+      ])
+        app.driver.run(sql, who.id);
+    };
+    // The first block takes the counters; the contract goes before the second, the apply.
+    app.beforeBlocks = [null, deleteContract];
+    const reply = await send(who, androidProof(TOKEN));
+    expect(app.beforeBlocks).toEqual([]);
+    expect(app.stub.calls).toHaveLength(1);
+    expect(reply.status).toBe(401);
+    expect(reply.json.error.code).toBe('unauthorized');
+    expect(passCount()).toBe(0);
+  });
+
+  it('rolls the pass row back with the contract update that failed (one block)', async () => {
+    const who = await routeOwner();
+    answer({ binding: who.binding });
+    app.failRuns = /^UPDATE managed_owners/;
+    const reply = await send(who, androidProof(TOKEN));
+    app.failRuns = null;
+    expect(reply.status).toBe(500);
+    expect(reply.json.error.code).toBe('internal_error');
+    expect(passCount()).toBe(0);
+    expect(await ownerOf(who)).toMatchObject({ plan: 'trial', validUntil: null });
+    // Nothing half-written stands in the way: the next send applies it.
+    expect((await send(who, androidProof(TOKEN))).json.result).toBe('applied');
+  });
+
+  it('keeps the order key of a refund found before the purchase was applied', async () => {
+    const who = await routeOwner();
+    answer({ binding: who.binding, state: 'refunded', orderId: ORDER });
+    const reply = await send(who, androidProof(TOKEN_2));
+    expect(reply.status).toBe(409);
+    expect(reply.json.error.code).toBe('pass_revoked');
+    expect(
+      app.driver.get(
+        'SELECT state, owner_id, order_key FROM managed_passes WHERE id = ?',
+        candidateId('android', 'production', PRODUCT, TOKEN_2),
+      ),
+    ).toEqual({
+      state: 'revoked',
+      owner_id: null,
+      order_key: orderKey(PASS_SEALING_SECRET, ORDER),
+    });
+  });
+
+  it('reads the key again once the body has arrived, before counting or asking', async () => {
+    const who = await routeOwner();
+    answer({ binding: who.binding });
+    const upload = heldUpload();
+    const sending = app.call('POST', '/passes/activate', {
+      token: who.token,
+      body: androidProof(TOKEN),
+      upload,
+    });
+    await upload.started;
+    const rotated = await app.call('POST', `/admin/owners/${who.id}/rotate-token`, {
+      token: MANAGED_ADMIN_KEY,
+    });
+    expect(rotated.status).toBe(200);
+    upload.release();
+    const reply = await sending;
+    expect(reply.status).toBe(401);
+    expect(reply.json.error.code).toBe('unauthorized');
+    expect(app.stub.calls).toHaveLength(0);
+    expect(counters(app.driver)).toEqual([]);
+    expect(passCount()).toBe(0);
+  });
+
+  it('never prints a proof, token, transaction id or order id', async () => {
+    const printed = vi.mocked(console.error);
+    const who = await routeOwner();
+    const signed = appleProof({ otid: OTID, tid: TID });
+    answer({ binding: who.binding });
+    expect((await send(who, { platform: 'ios', signedTransaction: signed })).status).toBe(200);
+    answer({ binding: who.binding, orderId: ORDER });
+    expect((await send(who, androidProof(TOKEN))).status).toBe(200);
+    // The answers that write a log line: another product, and a refusal by the service.
+    answer({ binding: who.binding, productId: 'other_product', orderId: ORDER });
+    expect((await send(who, androidProof(TOKEN_2))).status).toBe(503);
+    app.stub.respond(() => ({ status: 401, body: { error: 'credential' } }));
+    expect((await send(who, androidProof(TOKEN_2))).status).toBe(503);
+    // An iOS replay whose stored reference does not open: the ledger row is tampered with.
+    const sqlite = new DatabaseSync(app.registryPath);
+    sqlite
+      .prepare('UPDATE managed_passes SET reference_sealed = ? WHERE id = ?')
+      .run('AAAA.BBBB', candidateId('ios', 'production', PRODUCT, OTID));
+    sqlite.close();
+    expect((await send(who, { platform: 'ios', signedTransaction: signed })).status).toBe(200);
+    const lines = printed.mock.calls.map((args) => args.map(String).join(' '));
+    expect(lines).toEqual([
+      'pass verifier answered another product',
+      'pass verification refused: credential',
+      'pass reference could not be opened',
+    ]);
+    const everything = JSON.stringify([
+      printed.mock.calls,
+      vi.mocked(console.log).mock.calls,
+      vi.mocked(console.warn).mock.calls,
+    ]);
+    for (const secret of [signed, TOKEN, TOKEN_2, OTID, TID, ORDER]) {
+      expect(everything).not.toContain(secret);
+    }
   });
 });

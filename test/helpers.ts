@@ -7,11 +7,16 @@
  */
 import type { HostingConfig } from '../src/api/deps.js';
 import type { Limits } from '../src/limits.js';
+import type { PassStub } from './passStub.js';
 
 export const SETUP_KEY = 'test-setup-key-0123456789abcdef';
 export const START = new Date('2026-09-09T09:00:00.000Z');
 export const MANAGED_ADMIN_KEY = 'test-managed-operator-key-0123456789abcdef';
 export const MANAGED_SECRET = 'test-managed-directory-secret-0123456789abcdef';
+// The pass settings' fixed fake values (src/managed/pass.ts); no deployment uses them.
+export const PASS_VERIFICATION_SECRET = 'test-pass-verification-secret-0123456789';
+export const PASS_SEALING_SECRET = 'test-pass-sealing-secret-0123456789abcdef';
+export const PASS_PRODUCT = 'club_pass_12m';
 
 export interface RequestInit_ {
   method?: string;
@@ -59,6 +64,37 @@ export interface ServerOptions {
   managed: boolean;
   /** The app-link variables (src/http/appLinks.ts), as a deployment would set them. */
   appLinks: Record<string, string>;
+  /**
+   * Managed only: the pass settings, with the fake verification service each runtime reaches
+   * (a URL on Node, a service binding on Workers). Null leaves passes unconfigured.
+   */
+  passes: PassOptions | null;
+}
+
+export interface PassOptions {
+  stub: PassStub;
+  /** `CLUB_PASS_SALES`, as written; absent means open. */
+  sales?: string;
+  /** `CLUB_PASS_TEST_PURCHASES`, as written; absent refuses test purchases. */
+  testPurchases?: string;
+  proofHours?: number;
+  capPercent?: number;
+}
+
+/** The `CLUB_PASS_*` strings a deployment would set for `passes`, the target left out. */
+export function passVars(passes: PassOptions): Record<string, string> {
+  const vars: Record<string, string> = {
+    CLUB_PASS_VERIFICATION_SECRET: PASS_VERIFICATION_SECRET,
+    CLUB_PASS_SEALING_SECRET: PASS_SEALING_SECRET,
+    CLUB_PASS_PRODUCT_IOS: PASS_PRODUCT,
+    CLUB_PASS_PRODUCT_ANDROID: PASS_PRODUCT,
+  };
+  if (passes.sales !== undefined) vars.CLUB_PASS_SALES = passes.sales;
+  if (passes.testPurchases !== undefined) vars.CLUB_PASS_TEST_PURCHASES = passes.testPurchases;
+  if (passes.proofHours !== undefined)
+    vars.CLUB_PASS_RECOVER_PROOF_HOURS = String(passes.proofHours);
+  if (passes.capPercent !== undefined) vars.CLUB_PASS_CAP_PERCENT = String(passes.capPercent);
+  return vars;
 }
 
 export const DEFAULTS: ServerOptions = {
@@ -73,6 +109,7 @@ export const DEFAULTS: ServerOptions = {
   objectName: null,
   managed: false,
   appLinks: {},
+  passes: null,
 };
 
 export const newClock = (): Clock => ({

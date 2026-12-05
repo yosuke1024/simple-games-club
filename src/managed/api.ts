@@ -39,8 +39,9 @@ import {
   planOf,
   type ManagedPlanId,
 } from './plans.js';
-import type { PassSettings } from './pass.js';
+import { UNPAID_ADDRESS_PER_HOUR, type PassSettings } from './pass.js';
 import type { PassLedger } from './passLedger.js';
+import { activatePass, getPasses, type PassContext } from './passRoutes.js';
 import type { PassFetch } from './passVerifier.js';
 import { ManagedStore, type ManagedClub, type ManagedOwner } from './store.js';
 import { managedMemberToken, type ManagedTransport } from './tenant.js';
@@ -147,6 +148,9 @@ export function createManagedApi(options: {
   const ownerLimiter = new RateLimiter(60, 60_000);
   const publicLimiter = new RateLimiter(60, 60_000);
   const trialLimiter = new RateLimiter(10, 60_000);
+  // Contracts without a paid pass: verification attempts per client address, beside the tables'
+  // own counts. Memory only, so the tables, not this, are what survives a restart.
+  const unpaidAddressLimiter = new RateLimiter(UNPAID_ADDRESS_PER_HOUR, 3_600_000);
   // A floor join asks the club before it is forwarded, and the club's own join limit sits
   // behind that forward. This applies the same number in front of the question, per club
   // and client address (the club's own join limit is per club, so one club's count must
@@ -608,6 +612,35 @@ export function createManagedApi(options: {
           const owner = ownerAuth();
           return json(200, await ownerSpace(owner.id));
         }
+        // Without a ledger the service has no pass routes at all: 404 `not_found`.
+        const passes = options.passes ?? null;
+        if (passes !== null && path.startsWith(`${MANAGED_PREFIX}/passes`)) {
+          const context = (): PassContext => ({
+            store,
+            ledger: passes.ledger,
+            settings: passes.settings,
+            verifier: passes.verifier,
+            config,
+            transport,
+            withClubMutation,
+            atomic: passes.ledger.atomic,
+            unpaidAddressLimiter,
+            request,
+            json,
+            ownerAuth,
+            ownerAfterAwait,
+            ownerSpace,
+            ownerShape: (owner) => ownerShape(owner, request.now),
+            adminAuth,
+            readBody: async (limit) => {
+              bodyRead = true;
+              return readJsonObject(request.body, limit);
+            },
+          });
+          if (method === 'GET' && path === `${MANAGED_PREFIX}/passes`) return getPasses(context());
+          if (method === 'POST' && path === `${MANAGED_PREFIX}/passes/activate`)
+            return await activatePass(context());
+        }
         if (method === 'POST' && path === `${MANAGED_PREFIX}/clubs`) {
           let owner = ownerAuth();
           if (!active(owner, request.now) && !lapsed(owner, request.now)) throw inactive();
@@ -715,7 +748,9 @@ export function createManagedApi(options: {
         throw notFound('no such endpoint');
       } catch (error) {
         if (error instanceof ApiError)
-          return json(error.status, { error: { code: error.code, message: error.message } });
+          return json(error.status, {
+            error: { code: error.code, message: error.message, ...error.details },
+          });
         // Do not log bodies or headers: both operator and member credentials travel here.
         console.error('managed club request failed');
         return json(500, { error: { code: 'internal_error', message: 'internal error' } });
