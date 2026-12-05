@@ -79,6 +79,8 @@ export interface PassOptions {
   testPurchases?: string;
   proofHours?: number;
   capPercent?: number;
+  /** `CLUB_PASS_PRODUCT_IOS` / `_ANDROID`; both `PASS_PRODUCT` when absent. */
+  products?: { ios: string; android: string };
 }
 
 /** The `CLUB_PASS_*` strings a deployment would set for `passes`, the target left out. */
@@ -86,8 +88,8 @@ export function passVars(passes: PassOptions): Record<string, string> {
   const vars: Record<string, string> = {
     CLUB_PASS_VERIFICATION_SECRET: PASS_VERIFICATION_SECRET,
     CLUB_PASS_SEALING_SECRET: PASS_SEALING_SECRET,
-    CLUB_PASS_PRODUCT_IOS: PASS_PRODUCT,
-    CLUB_PASS_PRODUCT_ANDROID: PASS_PRODUCT,
+    CLUB_PASS_PRODUCT_IOS: passes.products?.ios ?? PASS_PRODUCT,
+    CLUB_PASS_PRODUCT_ANDROID: passes.products?.android ?? PASS_PRODUCT,
   };
   if (passes.sales !== undefined) vars.CLUB_PASS_SALES = passes.sales;
   if (passes.testPurchases !== undefined) vars.CLUB_PASS_TEST_PURCHASES = passes.testPurchases;

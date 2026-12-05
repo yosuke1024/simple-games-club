@@ -3,16 +3,17 @@
  * transaction helper, the refund rule replayed against stored rows, the counters' order and the
  * deletion runbook. Node only (it opens node:sqlite by hand).
  */
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { loadConfig } from '../src/config.js';
 import { openDatabase, type NodeDatabase } from '../src/db/database.js';
 import type { SqlDriver } from '../src/db/driver.js';
 import type { ApiRequest } from '../src/http/api.js';
 import { createManagedApi } from '../src/managed/api.js';
-import { nodeAtomic } from '../src/managed/node.js';
+import { createNodeManaged, nodeAtomic } from '../src/managed/node.js';
 import {
   candidateId,
   capsFor,
@@ -203,6 +204,40 @@ const PASS_OBJECTS = [
 const counters = (driver: SqlDriver) =>
   driver.all('SELECT bucket, subject, period, count FROM managed_pass_counters ORDER BY 1, 2, 3');
 
+/** A registry from before the self-service plans, with one Basic contract. */
+const LEGACY_REGISTRY = `
+  CREATE TABLE managed_owners (
+    id TEXT PRIMARY KEY, reference TEXT NOT NULL UNIQUE,
+    plan TEXT NOT NULL CHECK (plan = 'basic'), valid_until TEXT NOT NULL,
+    token_hash TEXT NOT NULL UNIQUE, created_at TEXT NOT NULL,
+    credential_version INTEGER NOT NULL DEFAULT 1
+  );
+  CREATE TABLE managed_clubs (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE,
+    owner_id TEXT NOT NULL REFERENCES managed_owners(id), client_id TEXT NOT NULL,
+    name TEXT NOT NULL, nickname TEXT NOT NULL, created_at TEXT NOT NULL,
+    member_count INTEGER NOT NULL DEFAULT 1, status TEXT NOT NULL DEFAULT 'provisioning',
+    visibility TEXT NOT NULL DEFAULT 'private', approval_required INTEGER NOT NULL DEFAULT 0,
+    allowed_game_ids TEXT, listed INTEGER NOT NULL DEFAULT 0, UNIQUE(owner_id, client_id)
+  );
+  CREATE INDEX managed_clubs_owner ON managed_clubs(owner_id, seq);
+  CREATE INDEX managed_clubs_directory ON managed_clubs(listed, seq);
+  INSERT INTO managed_owners VALUES ('o_legacy000001', 'legacy-reference', 'basic',
+    '2026-11-23T12:00:00.000Z', 'legacy-hash', '2026-10-23T12:00:00.000Z', 7);
+`;
+
+/** The pass tables exist and point at the current owners table, not the renamed legacy one. */
+function expectPassTablesOnOwners(driver: SqlDriver): void {
+  expect(tables(driver)).toEqual(expect.arrayContaining(PASS_OBJECTS));
+  expect(tables(driver)).not.toContain('managed_owners_v1');
+  for (const table of ['managed_passes', 'managed_pass_bindings', 'managed_pass_marks']) {
+    expect(driver.all(`PRAGMA foreign_key_list(${table})`).map((row) => row.table)).toEqual(
+      ['managed_owners'].concat(table === 'managed_pass_marks' ? ['managed_passes'] : []).sort(),
+    );
+  }
+  expect(driver.all('PRAGMA foreign_key_check')).toEqual([]);
+}
+
 describe('pass ledger tables', () => {
   it('creates the four tables and their indexes on a fresh registry, and again harmlessly', () => {
     const reg = registry();
@@ -221,37 +256,10 @@ describe('pass ledger tables', () => {
 
   it('is created after the legacy registry migration, referencing the renamed owners table', () => {
     const { db } = open();
-    db.driver.exec(`
-      CREATE TABLE managed_owners (
-        id TEXT PRIMARY KEY, reference TEXT NOT NULL UNIQUE,
-        plan TEXT NOT NULL CHECK (plan = 'basic'), valid_until TEXT NOT NULL,
-        token_hash TEXT NOT NULL UNIQUE, created_at TEXT NOT NULL,
-        credential_version INTEGER NOT NULL DEFAULT 1
-      );
-      CREATE TABLE managed_clubs (
-        seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE,
-        owner_id TEXT NOT NULL REFERENCES managed_owners(id), client_id TEXT NOT NULL,
-        name TEXT NOT NULL, nickname TEXT NOT NULL, created_at TEXT NOT NULL,
-        member_count INTEGER NOT NULL DEFAULT 1, status TEXT NOT NULL DEFAULT 'provisioning',
-        visibility TEXT NOT NULL DEFAULT 'private', approval_required INTEGER NOT NULL DEFAULT 0,
-        allowed_game_ids TEXT, listed INTEGER NOT NULL DEFAULT 0, UNIQUE(owner_id, client_id)
-      );
-      CREATE INDEX managed_clubs_owner ON managed_clubs(owner_id, seq);
-      CREATE INDEX managed_clubs_directory ON managed_clubs(listed, seq);
-    `);
-    db.driver.run(
-      `INSERT INTO managed_owners VALUES ('o_legacy000001', 'legacy-reference', 'basic',
-        '2026-11-23T12:00:00.000Z', 'legacy-hash', '2026-10-23T12:00:00.000Z', 7)`,
-    );
+    db.driver.exec(LEGACY_REGISTRY);
     const store = new ManagedStore(db.driver);
     const ledger = new PassLedger(db.driver, nodeAtomic(db.driver));
-    expect(tables(db.driver)).toEqual(expect.arrayContaining(PASS_OBJECTS));
-    expect(tables(db.driver)).not.toContain('managed_owners_v1');
-    for (const table of ['managed_passes', 'managed_pass_bindings', 'managed_pass_marks']) {
-      expect(db.driver.all(`PRAGMA foreign_key_list(${table})`).map((row) => row.table)).toEqual(
-        ['managed_owners'].concat(table === 'managed_pass_marks' ? ['managed_passes'] : []).sort(),
-      );
-    }
+    expectPassTablesOnOwners(db.driver);
     const reg: Registry = { driver: db.driver, path: '', store, ledger, atomic: ledger.atomic };
     const owner = store.owner('o_legacy000001')!;
     ledger.saveBinding(bindingOf(owner), owner.id);
@@ -265,6 +273,25 @@ describe('pass ledger tables', () => {
     });
     expect(store.owner(owner.id)?.validUntil).toBe('2027-11-23T12:00:00.000Z');
     expect(db.driver.all('PRAGMA foreign_key_check')).toEqual([]);
+  });
+
+  it('is created after the legacy migration by the Node service itself', () => {
+    const dataDir = mkdtempSync(join(dir, 'node-'));
+    mkdirSync(join(dataDir, 'managed'));
+    const file = join(dataDir, 'managed', 'directory.sqlite');
+    const legacy = new DatabaseSync(file);
+    legacy.exec(LEGACY_REGISTRY);
+    legacy.close();
+    const service = createNodeManaged({
+      ...loadConfig({ CLUB_DATA_DIR: dataDir, CLUB_SECRET: 'node-service-test-secret' }),
+      managedHosting: { secret: MANAGED_SECRET, adminKey: MANAGED_ADMIN_KEY, corsOrigins: [] },
+      passEnv: {},
+    });
+    expect(service).not.toBeNull();
+    service!.close();
+    const { db } = open(file);
+    expectPassTablesOnOwners(db.driver);
+    expect(db.driver.get('SELECT id FROM managed_owners')).toEqual({ id: 'o_legacy000001' });
   });
 
   it('refuses an applied row without its interval and allows a detached one', () => {
@@ -910,6 +937,71 @@ describe('the activate counters block', () => {
     expect(reg.ledger.count(unpaid())).toBe(1);
   });
 
+  it('refuses at the club day cap of the check before a consume, which activate does not share', () => {
+    const reg = registry();
+    const owner = addOwner(reg);
+    fill(reg, club('preconsume'), 225);
+    const before = counters(reg.driver);
+    const limiter = counting();
+    expect(take(reg, owner.id, limiter, 'preconsume')).toEqual({
+      kind: 'limited',
+      code: 'pass_verification_unavailable',
+    });
+    expect(limiter.allow).not.toHaveBeenCalled();
+    expect(counters(reg.driver)).toEqual(before);
+    expect(take(reg, owner.id, limiter, 'activate')).toEqual({ kind: 'taken' });
+    expect(reg.ledger.count(club())).toBe(1);
+  });
+
+  it('counts a contract whose only production pass was refunded as unpaid', () => {
+    const reg = registry();
+    const owner = addOwner(reg);
+    const v = android(TOKEN, bindingOf(owner));
+    apply(reg, owner, v, '2026-02-01T00:00:00Z');
+    expect(reg.ledger.hasPaidPass(owner.id)).toBe(true);
+    reg.atomic(() => revokeBody(reg, v.id, null, at('2026-02-02T00:00:00Z')));
+    expect(reg.ledger.pass(v.id)).toMatchObject({ ownerId: owner.id, state: 'revoked' });
+    expect(reg.ledger.hasPaidPass(owner.id)).toBe(false);
+    const limiter = counting();
+    expect(take(reg, owner.id, limiter)).toEqual({ kind: 'taken' });
+    expect(limiter.allow).toHaveBeenCalledTimes(1);
+    expect(reg.ledger.count(unpaid())).toBe(1);
+  });
+
+  it('counts by the UTC day whatever the host’s time zone', () => {
+    // Set here, not trusted from the host: in UTC the local and the UTC day are one, and a day
+    // computed in local time would pass unseen.
+    const zone = process.env.TZ;
+    process.env.TZ = 'Asia/Tokyo';
+    try {
+      // The zone took effect: 15:30 UTC is already the next day in Tokyo.
+      const late = at('2026-03-01T15:30:00Z');
+      expect(late.getDate()).toBe(2);
+      const reg = registry();
+      const owner = addOwner(reg);
+      expect(
+        reg.atomic(() =>
+          takeActivateCounters(
+            { ledger: reg.ledger, limits, unpaidAddressLimiter: counting() },
+            owner.id,
+            'activate',
+            '203.0.113.7',
+            late,
+          ),
+        ),
+      ).toEqual({ kind: 'taken' });
+      expect(counters(reg.driver)).toEqual([
+        { bucket: 'activate-owner', subject: owner.id, period: '2026-03-01T15', count: 1 },
+        { bucket: 'activate-owner-day', subject: owner.id, period: '2026-03-01', count: 1 },
+        { bucket: 'day', subject: 'activate', period: '2026-03-01', count: 1 },
+        { bucket: 'day-unpaid', subject: 'activate', period: '2026-03-01', count: 1 },
+      ]);
+    } finally {
+      if (zone === undefined) delete process.env.TZ;
+      else process.env.TZ = zone;
+    }
+  });
+
   it('takes the same contract units for activate and preconsume', () => {
     const reg = registry();
     const owner = addOwner(reg);
@@ -1056,6 +1148,10 @@ describe('operator reads', () => {
     expect(reg.ledger.list('marked', null)).toEqual({ passes: [], nextCursor: null });
     reg.atomic(() => reg.ledger.markPass('transaction_differs', ids[7]!, iso('2026-03-02')));
     expect(reg.ledger.list('marked', null).passes.map((row) => row.id)).toEqual([ids[7]]);
+    // A second mark lists the pass once, and pushes no other pass off a page.
+    reg.atomic(() => reg.ledger.markPass('refund_review', ids[7]!, iso('2026-03-03')));
+    expect(reg.ledger.list('marked', null).passes.map((row) => row.id)).toEqual([ids[7]]);
+    expect(reg.ledger.list('test', null).passes.map((row) => row.id)).toEqual(ids.slice(0, 50));
     expect(reg.ledger.stats()).toEqual({
       applied: 0,
       revoked: 0,
@@ -1363,7 +1459,7 @@ describe('the activate route on a registry file', () => {
   it('refuses a deleted contract’s purchases sent again by another contract (option A)', async () => {
     const x = await routeOwner();
     const y = await routeOwner();
-    const signed = appleProof({ otid: OTID, tid: TID });
+    const signed = appleProof({ otid: OTID, tid: TID, appAccountToken: x.binding });
     const iosProof = { platform: 'ios', signedTransaction: signed };
     answer({ binding: x.binding, orderId: null });
     expect((await send(x, iosProof)).json.result).toBe('applied');
@@ -1418,9 +1514,9 @@ describe('the activate route on a registry file', () => {
     expect(await ownerOf(y)).toMatchObject({ plan: 'trial', validUntil: null });
   });
 
-  const iosProof = (tid = TID) => ({
+  const iosProof = (binding: string, tid = TID) => ({
     platform: 'ios',
-    signedTransaction: appleProof({ otid: OTID, tid }),
+    signedTransaction: appleProof({ otid: OTID, tid, appAccountToken: binding }),
   });
   const iosId = candidateId('ios', 'production', PRODUCT, OTID);
   const passCount = () =>
@@ -1429,9 +1525,11 @@ describe('the activate route on a registry file', () => {
   it('marks one other transaction once over two sends of an applied iOS purchase', async () => {
     const who = await routeOwner();
     answer({ binding: who.binding });
-    expect((await send(who, iosProof())).json.result).toBe('applied');
+    expect((await send(who, iosProof(who.binding))).json.result).toBe('applied');
     for (let i = 0; i < 2; i += 1) {
-      expect((await send(who, iosProof('2000000000000003'))).json.result).toBe('already-applied');
+      expect((await send(who, iosProof(who.binding, '2000000000000003'))).json.result).toBe(
+        'already-applied',
+      );
     }
     expect(app.stub.calls).toHaveLength(1);
     expect(
@@ -1442,12 +1540,12 @@ describe('the activate route on a registry file', () => {
   it('goes on to the service when a refund revokes the iOS row while its reference is opened', async () => {
     const who = await routeOwner();
     answer({ binding: who.binding });
-    expect((await send(who, iosProof())).json.result).toBe('applied');
+    expect((await send(who, iosProof(who.binding))).json.result).toBe('applied');
     // The refund lands after the route read the row and opened its reference, before its block.
     app.beforeBlocks = [
       () => app.block(() => revokeBody(app.deps, iosId, null, new Date(app.now))),
     ];
-    const reply = await send(who, iosProof());
+    const reply = await send(who, iosProof(who.binding));
     expect(app.beforeBlocks).toEqual([]);
     // Not answered from a ledger that changed: the service is asked, and the revoke stands.
     expect(app.stub.calls).toHaveLength(2);
@@ -1535,13 +1633,13 @@ describe('the activate route on a registry file', () => {
   it('never prints a proof, token, transaction id or order id', async () => {
     const printed = vi.mocked(console.error);
     const who = await routeOwner();
-    const signed = appleProof({ otid: OTID, tid: TID });
+    const signed = appleProof({ otid: OTID, tid: TID, appAccountToken: who.binding });
     answer({ binding: who.binding });
     expect((await send(who, { platform: 'ios', signedTransaction: signed })).status).toBe(200);
     answer({ binding: who.binding, orderId: ORDER });
     expect((await send(who, androidProof(TOKEN))).status).toBe(200);
     // The answers that write a log line: another product, and a refusal by the service.
-    answer({ binding: who.binding, productId: 'other_product', orderId: ORDER });
+    answer({ binding: who.binding, impossibleProductId: 'other_product', orderId: ORDER });
     expect((await send(who, androidProof(TOKEN_2))).status).toBe(503);
     app.stub.respond(() => ({ status: 401, body: { error: 'credential' } }));
     expect((await send(who, androidProof(TOKEN_2))).status).toBe(503);

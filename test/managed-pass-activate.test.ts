@@ -96,9 +96,19 @@ const android = (token: string, preconsume = false) =>
   preconsume
     ? { platform: 'android', purchaseToken: token, preconsume: true }
     : { platform: 'android', purchaseToken: token };
-const ios = (otid: string, tid: string, environment?: 'Production' | 'Sandbox') => ({
+/** `binding` is the appAccountToken the app handed the store; the service answers it back. */
+const ios = (
+  otid: string,
+  tid: string,
+  options: { environment?: string; binding?: string } = {},
+) => ({
   platform: 'ios',
-  signedTransaction: appleProof({ otid, tid, environment }),
+  signedTransaction: appleProof({
+    otid,
+    tid,
+    environment: options.environment,
+    appAccountToken: options.binding,
+  }),
 });
 
 const activate = (who: Owner, body: unknown, ip = freshAddress()): Promise<Reply> =>
@@ -326,7 +336,7 @@ describe('POST /passes/activate applies a purchase', () => {
     const who = await owner();
     await buy(who, android(TOKEN));
     server.clock.advance(86_400_000);
-    await buy(who, ios(OTID, TID));
+    await buy(who, ios(OTID, TID, { binding: await bindingOf(who) }));
     expect(await ownerOf(who)).toMatchObject({
       plan: 'basic',
       validUntil: '2028-09-09T09:00:00.000Z',
@@ -366,12 +376,13 @@ describe('POST /passes/activate applies a purchase', () => {
   it('answers a purchase already on this contract from the ledger, uncounted', async () => {
     await start();
     const who = await owner();
+    const onIos = ios(OTID, TID, { binding: await bindingOf(who) });
     await buy(who, android(TOKEN));
-    await buy(who, ios(OTID, TID));
+    await buy(who, onIos);
     const until = (await ownerOf(who)).validUntil;
     // More replays than the hourly attempts: none reaches the service or uses an attempt.
     for (let i = 0; i < 4; i += 1) {
-      for (const body of [android(TOKEN), ios(OTID, TID)]) {
+      for (const body of [android(TOKEN), onIos]) {
         const reply = await activate(who, body);
         expect(reply.status).toBe(200);
         expect(reply.json.result).toBe('already-applied');
@@ -386,10 +397,11 @@ describe('POST /passes/activate applies a purchase', () => {
   it('answers iOS with the same purchase and another transaction from the ledger', async () => {
     await start();
     const who = await owner();
-    await buy(who, ios(OTID, TID));
+    const binding = await bindingOf(who);
+    await buy(who, ios(OTID, TID, { binding }));
     const until = (await ownerOf(who)).validUntil;
     for (let i = 0; i < 2; i += 1) {
-      const reply = await activate(who, ios(OTID, TID_2));
+      const reply = await activate(who, ios(OTID, TID_2, { binding }));
       expect(reply.status).toBe(200);
       expect(reply.json.result).toBe('already-applied');
     }
@@ -441,13 +453,15 @@ describe('POST /passes/activate refuses', () => {
     expectError(notApplied, 409, 'pass_bound_elsewhere');
     expect(notApplied.json.error.appliedElsewhere).toBe(false);
     // Applied to x: an iOS proof is always verified first, then refused with the flag.
-    await buy(x, ios(OTID, TID));
-    const applied = await activate(y, ios(OTID, TID));
+    const xPurchase = ios(OTID, TID, { binding: xBinding });
+    await buy(x, xPurchase);
+    const applied = await activate(y, xPurchase);
     expectError(applied, 409, 'pass_bound_elsewhere');
     expect(applied.json.error.appliedElsewhere).toBe(true);
-    // Even under y's own binding, a purchase applied to x extends nothing here.
-    answer({ binding: await bindingOf(y) });
-    const mine = await activate(y, ios(OTID, TID));
+    // Even under y's own binding, which the store would never answer for x's purchase, a
+    // purchase applied to x extends nothing here.
+    answer({ impossibleBinding: await bindingOf(y) });
+    const mine = await activate(y, xPurchase);
     expectError(mine, 409, 'pass_bound_elsewhere');
     expect(mine.json.error.appliedElsewhere).toBe(true);
     expect(stub.calls).toHaveLength(4);
@@ -467,7 +481,7 @@ describe('POST /passes/activate refuses', () => {
   it('a lower-case binding from the service, which it never sends, as unavailable', async () => {
     await start();
     const who = await owner();
-    answer({ binding: (await bindingOf(who)).toLowerCase() });
+    answer({ impossibleBinding: (await bindingOf(who)).toLowerCase() });
     expectError(await activate(who, android(TOKEN)), 503, 'pass_verification_unavailable');
     answer({ binding: await bindingOf(who) });
     expect((await activate(who, android(TOKEN))).json.result).toBe('applied');
@@ -491,10 +505,11 @@ describe('POST /passes/activate refuses', () => {
     const x = await owner();
     const y = await owner();
     const z = await owner();
-    await buy(x, ios(OTID, TID));
+    const xPurchase = ios(OTID, TID, { binding: await bindingOf(x) });
+    await buy(x, xPurchase);
     // y sends x's purchase and the service reports the refund: it is revoked wherever it was.
-    answer({ binding: await bindingOf(y), state: 'refunded' });
-    expectError(await activate(y, ios(OTID, TID)), 409, 'pass_revoked');
+    answer({ state: 'refunded' });
+    expectError(await activate(y, xPurchase), 409, 'pass_revoked');
     expect((await passes(x)).json.passes[0].state).toBe('revoked');
     // A forged signature: the service cannot verify either payload.
     fixed({ status: 404, body: { error: 'purchase-not-found' } });
@@ -511,21 +526,106 @@ describe('POST /passes/activate refuses', () => {
     await start();
     const who = await owner();
     const other = await owner();
-    await buy(who, ios(OTID, TID));
+    const binding = await bindingOf(who);
+    await buy(who, ios(OTID, TID, { binding }));
     // The refund reaches the club through another contract's send: the service reports it.
-    answer({ binding: await bindingOf(other), state: 'refunded' });
-    expectError(await activate(other, ios(OTID, TID)), 409, 'pass_revoked');
+    answer({ state: 'refunded' });
+    expectError(await activate(other, ios(OTID, TID, { binding })), 409, 'pass_revoked');
     expect((await passes(who)).json.passes[0].state).toBe('revoked');
     expect(stub.calls).toHaveLength(2);
     // One attempt of this contract used this hour; the resends below use none of the five left.
     for (let i = 0; i < 4; i += 1) {
-      expectError(await activate(who, ios(OTID, i % 2 === 0 ? TID : TID_2)), 409, 'pass_revoked');
+      expectError(
+        await activate(who, ios(OTID, i % 2 === 0 ? TID : TID_2, { binding })),
+        409,
+        'pass_revoked',
+      );
     }
     expect(stub.calls).toHaveLength(2);
     pending();
     for (let i = 0; i < 5; i += 1) expect((await activate(who, android(TOKEN_2))).status).toBe(202);
     expectError(await activate(who, android(TOKEN_2)), 429, 'rate_limited');
     expect(stub.calls).toHaveLength(7);
+  });
+
+  it('this contract’s own refunded Android purchase from the ledger, uncounted', async () => {
+    await start();
+    const who = await owner();
+    await buy(who, android(TOKEN));
+    // The refund is found by the check before a consume, which always asks the service.
+    answer({ binding: await bindingOf(who), state: 'refunded', orderId: ORDER });
+    expectError(await activate(who, android(TOKEN, true)), 409, 'pass_revoked');
+    expect((await passes(who)).json.passes[0].state).toBe('revoked');
+    expect(stub.calls).toHaveLength(2);
+    // Two attempts of this contract used this hour; the resends below use none of the four left.
+    for (let i = 0; i < 6; i += 1) {
+      expectError(await activate(who, android(TOKEN)), 409, 'pass_revoked');
+    }
+    expect(stub.calls).toHaveLength(2);
+    pending();
+    for (let i = 0; i < 4; i += 1) expect((await activate(who, android(TOKEN_2))).status).toBe(202);
+    expectError(await activate(who, android(TOKEN_2)), 429, 'rate_limited');
+    expect(stub.calls).toHaveLength(6);
+  });
+
+  it('trusts the binding the service answers, not the one in the payload', async () => {
+    await start();
+    const x = await owner();
+    const y = await owner();
+    const xBinding = await bindingOf(x);
+    // The app sent the binding in lower case: the service answers it upper-cased, as stored.
+    stub.respond((call) => ok(call));
+    expect(
+      (await activate(x, ios(OTID, TID, { binding: xBinding.toLowerCase() }))).json.result,
+    ).toBe('applied');
+    // A payload naming x's binding while the service answers y's: the service decides.
+    answer({ impossibleBinding: await bindingOf(y) });
+    const reply = await activate(
+      x,
+      ios('2000000000000011', '2000000000000012', { binding: xBinding }),
+    );
+    expectError(reply, 409, 'pass_bound_elsewhere');
+    expect(reply.json.error.appliedElsewhere).toBe(false);
+    expect((await passes(x)).json.passes).toHaveLength(1);
+  });
+
+  it('an iOS proof from Xcode or local StoreKit testing, before anything is counted or asked', async () => {
+    await start({ testPurchases: 'accept' });
+    const who = await owner();
+    const binding = await bindingOf(who);
+    answer({ binding });
+    for (const environment of ['Xcode', 'LocalTesting']) {
+      expectError(
+        await activate(who, ios(OTID, TID, { environment, binding })),
+        400,
+        'purchase_invalid',
+      );
+    }
+    expect(stub.calls).toHaveLength(0);
+    expect((await passes(who)).json.passes).toEqual([]);
+    // The two refusals used none of this hour's six attempts.
+    pending();
+    for (let i = 0; i < 6; i += 1) expect((await activate(who, android(TOKEN))).status).toBe(202);
+    expectError(await activate(who, android(TOKEN)), 429, 'rate_limited');
+    expect(stub.calls).toHaveLength(6);
+  });
+
+  it('a purchase the service does not know, as invalid, counting the attempt', async () => {
+    await start();
+    const who = await owner();
+    // Nothing scripted: the fake answers as the service does for a purchase no store knows.
+    const tokens = Array.from({ length: 5 }, (_, i) => `fake-purchase-token-01${i}`);
+    for (const token of tokens) {
+      expectError(await activate(who, android(token)), 400, 'purchase_invalid');
+    }
+    expectError(
+      await activate(who, ios(OTID, TID, { binding: await bindingOf(who) })),
+      400,
+      'purchase_invalid',
+    );
+    expect(stub.calls).toHaveLength(6);
+    expectError(await activate(who, android(TOKEN)), 429, 'rate_limited');
+    expect(stub.calls).toHaveLength(6);
   });
 
   it('test purchases unless the service accepts them, and writes nothing for a refused one', async () => {
@@ -535,7 +635,11 @@ describe('POST /passes/activate refuses', () => {
     answer({ binding, environment: 'test' });
     expectError(await activate(who, android(TOKEN)), 400, 'purchase_invalid');
     expectError(await activate(who, android(TOKEN, true)), 400, 'purchase_invalid');
-    expectError(await activate(who, ios(OTID, TID, 'Sandbox')), 400, 'purchase_invalid');
+    expectError(
+      await activate(who, ios(OTID, TID, { environment: 'Sandbox', binding })),
+      400,
+      'purchase_invalid',
+    );
     // A refunded test purchase leaves no row: the next send asks the service again.
     answer({ binding, environment: 'test', state: 'refunded' });
     expectError(await activate(who, android(TOKEN_2)), 400, 'purchase_invalid');
@@ -548,7 +652,7 @@ describe('POST /passes/activate refuses', () => {
   it('accepts test purchases with the setting accept', async () => {
     await start({ testPurchases: 'accept' });
     const who = await owner();
-    await buy(who, ios(OTID, TID, 'Sandbox'), {});
+    await buy(who, ios(OTID, TID, { environment: 'Sandbox', binding: await bindingOf(who) }));
     expect((await passes(who)).json.passes[0]).toMatchObject({
       platform: 'ios',
       environment: 'test',
@@ -801,7 +905,8 @@ describe('POST /passes/activate and the verification service', () => {
         server.clock.advance(3_600_000);
         stub.respond((call: StubCall): StubAnswer => {
           if (scripted === 'drop') return scripted;
-          if (scripted.body === null) return ok(call, { binding, productId: 'other_product' });
+          if (scripted.body === null)
+            return ok(call, { binding, impossibleProductId: 'other_product' });
           if (scripted.body === 'nine') {
             const body = ok(call, { binding }).body as Record<string, unknown>;
             delete body.acknowledged;
@@ -811,10 +916,10 @@ describe('POST /passes/activate and the verification service', () => {
             return { status: 200, body: { ...(ok(call, { binding }).body as object), pad: 'x' } };
           }
           if (scripted.body === 'large') {
-            return {
-              status: 200,
-              body: { ...(ok(call, { binding }).body as object), pad: 'x'.repeat(17_000) },
-            };
+            // The ten keys and nothing else, past 16 KiB only by the whitespace JSON allows, so
+            // the size limit alone can refuse it.
+            const text = JSON.stringify(ok(call, { binding }).body);
+            return { status: 200, json: `{${' '.repeat(17_000)}${text.slice(1)}` };
           }
           return scripted;
         });
@@ -856,6 +961,36 @@ describe('POST /passes/activate and the verification service', () => {
       // Above the five seconds the log lines may take to arrive from workerd.
     }, 30_000);
   }
+
+  it('keeps nothing for a pending purchase that carries this contract’s binding', async () => {
+    await start();
+    const who = await owner();
+    // The binding is stored first, so only the pending state can keep the purchase out.
+    const binding = await bindingOf(who);
+    answer({ binding, state: 'pending' });
+    const reply = await activate(who, android(TOKEN));
+    expect(reply.status).toBe(202);
+    expect(reply.json).toEqual({ v: 1, result: 'pending' });
+    expect((await passes(who)).json.passes).toEqual([]);
+    expect(await ownerOf(who)).toMatchObject({ plan: 'trial', validUntil: null });
+    // Paid later: the next send reaches the service again and applies it.
+    answer({ binding });
+    expect((await activate(who, android(TOKEN))).json.result).toBe('applied');
+    expect(stub.calls).toHaveLength(2);
+  });
+
+  it('applies a purchase the store gives no completion time', async () => {
+    await start();
+    const who = await owner();
+    await buy(who, android(TOKEN), { purchasedAt: null });
+    const [pass] = (await passes(who)).json.passes;
+    expect(pass).toMatchObject({ state: 'applied', purchasedAt: null });
+    const record = await server.api(`${ROOT}/admin/passes/${pass.id}`, {
+      token: MANAGED_ADMIN_KEY,
+    });
+    expect(record.status).toBe(200);
+    expect(record.json.pass).toMatchObject({ purchasedAt: null, startsAt: pass.startsAt });
+  });
 
   it('answers pending with 202, keeps nothing, and counts every pending send', async () => {
     await start();
@@ -1144,4 +1279,98 @@ describe('POST /passes/activate limits', () => {
     expectError(await activate(await owner(), android(TOKEN), address), 429, 'rate_limited');
     expect(stub.calls).toHaveLength(calls + 1);
   });
+
+  it('counts the check before a consume in the 24 a day, and never a refused attempt', async () => {
+    await start();
+    // Applied the day before: a paying contract, so only its own hour and day can answer.
+    const who = await owner();
+    await buy(who, android(TOKEN));
+    at('2026-09-10T10:00:00.000Z');
+    pending();
+    for (let hour = 0; hour < 4; hour += 1) {
+      // Two hours of checks before a consume, then two of activations.
+      const body = hour < 2 ? android(TOKEN_2, true) : android(TOKEN_2);
+      for (let i = 0; i < 6; i += 1) expect((await activate(who, body)).status).toBe(202);
+      // Refused by the hour: these spend nothing of the day.
+      if (hour === 0) {
+        for (let i = 0; i < 6; i += 1) expectError(await activate(who, body), 429, 'rate_limited');
+      }
+      server.clock.advance(3_600_000);
+    }
+    expect(stub.calls).toHaveLength(1 + 24);
+    expectError(await activate(who, android(TOKEN_2)), 429, 'rate_limited');
+    expect(stub.calls).toHaveLength(1 + 24);
+  }, 30_000);
+
+  it('counts the addresses of one IPv6 /64 as one address for unpaid contracts', async () => {
+    await start();
+    pending();
+    const [a, b, c] = [await owner(), await owner(), await owner()];
+    for (let i = 1; i <= 12; i += 1) {
+      const address = `2001:db8:1:2::${i.toString(16)}`;
+      expect((await activate(i <= 6 ? a! : b!, android(TOKEN), address)).status).toBe(202);
+    }
+    expectError(await activate(c!, android(TOKEN), '2001:db8:1:2::ff'), 429, 'rate_limited');
+    expect(stub.calls).toHaveLength(12);
+    // The neighbouring /64 is another subscriber.
+    expect((await activate(c!, android(TOKEN), '2001:db8:1:3::1')).status).toBe(202);
+    expect(stub.calls).toHaveLength(13);
+  });
+
+  it('counts a contract whose only production pass was refunded as unpaid again', async () => {
+    await start();
+    const who = await owner();
+    await buy(who, android(TOKEN));
+    answer({ binding: await bindingOf(who), state: 'refunded' });
+    expectError(await activate(who, android(TOKEN, true)), 409, 'pass_revoked');
+    pending();
+    const shared = '192.0.2.50';
+    for (const other of [await owner(), await owner()]) {
+      for (let i = 0; i < 6; i += 1)
+        expect((await activate(other, android(TOKEN_2), shared)).status).toBe(202);
+    }
+    const calls = stub.calls.length;
+    // The address limiter applies to it again, as to any unpaid contract.
+    expectError(await activate(who, android(TOKEN_2), shared), 429, 'rate_limited');
+    expect(stub.calls).toHaveLength(calls);
+  });
+
+  it('keeps the two club day caps apart, and counts unpaid attempts in the club day', async () => {
+    // At 3 %: activate cap 13, of which unpaid contracts may use 9; preconsume cap 6.
+    await start({ capPercent: 3 });
+    const [p1, p2, p3] = [await owner(), await owner(), await owner()];
+    // Paying contracts, applied the day before.
+    for (const [who, token] of [
+      [p1!, TOKEN],
+      [p2!, TOKEN_2],
+      [p3!, TOKEN_3],
+    ] as const) {
+      await buy(who, android(token));
+    }
+    at('2026-09-10T10:00:00.000Z');
+    pending();
+    const fresh = 'fake-purchase-token-0100';
+    // Nine unpaid attempts: the unpaid share, and nine of the club's thirteen.
+    for (const [count, who] of [
+      [6, await owner()],
+      [3, await owner()],
+    ] as const) {
+      for (let i = 0; i < count; i += 1)
+        expect((await activate(who, android(fresh))).status).toBe(202);
+    }
+    for (let i = 0; i < 4; i += 1) expect((await activate(p1!, android(fresh))).status).toBe(202);
+    const calls = stub.calls.length;
+    expectError(await activate(p1!, android(fresh)), 503, 'pass_verification_unavailable');
+    // Refused by the club's cap: these spend none of p2's hour.
+    for (let i = 0; i < 6; i += 1)
+      expectError(await activate(p2!, android(fresh)), 503, 'pass_verification_unavailable');
+    expect(stub.calls).toHaveLength(calls);
+    // The checks before a consume have a cap of their own, still unused.
+    for (let i = 0; i < 6; i += 1)
+      expect((await activate(p2!, android(fresh, true))).status).toBe(202);
+    expect(stub.calls).toHaveLength(calls + 6);
+    // Which is enforced too.
+    expectError(await activate(p3!, android(fresh, true)), 503, 'pass_verification_unavailable');
+    expect(stub.calls).toHaveLength(calls + 6);
+  }, 30_000);
 });

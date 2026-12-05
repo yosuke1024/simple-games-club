@@ -560,8 +560,25 @@ describe('callVerifier', () => {
       authorization: `Bearer ${service.secret}`,
       'content-type': 'application/json',
     });
-    expect(JSON.parse(call?.init.body ?? '')).toEqual(androidRequest);
+    // The exact text: the service reads at most 34,000 bytes, padding included.
+    expect(call?.init.body).toBe(JSON.stringify(androidRequest));
     expect(call?.init.signal).toBeInstanceOf(AbortSignal);
+  });
+
+  it('sends the largest proofs the club accepts within the service’s 34,000 bytes', async () => {
+    const largest: PassVerifierRequest[] = [
+      { v: 1, kind: 'activate', proof: { platform: 'android', purchaseToken: 'x'.repeat(8192) } },
+      {
+        v: 1,
+        kind: 'activate',
+        proof: { platform: 'ios', signedTransaction: `${'a'.repeat(32_766 - 2)}.b.c` },
+      },
+    ];
+    for (const request of largest) {
+      const { fetch, calls } = answering(503, { error: 'purchase-unavailable' });
+      await callVerifier(fetch, service, request, androidExpected);
+      expect(new TextEncoder().encode(calls[0]?.init.body).byteLength).toBeLessThanOrEqual(34_000);
+    }
   });
 
   it('gives the service 25 seconds', async () => {

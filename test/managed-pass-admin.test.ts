@@ -99,9 +99,15 @@ const android = (token: string, preconsume = false) =>
   preconsume
     ? { platform: 'android', purchaseToken: token, preconsume: true }
     : { platform: 'android', purchaseToken: token };
-const ios = (otid: string, tid: string, environment: 'Production' | 'Sandbox' = 'Production') => ({
+/** `binding` is the appAccountToken the app handed the store; the service answers it back. */
+const ios = (
+  otid: string,
+  tid: string,
+  binding: string,
+  environment: 'Production' | 'Sandbox' = 'Production',
+) => ({
   platform: 'ios',
-  signedTransaction: appleProof({ otid, tid, environment }),
+  signedTransaction: appleProof({ otid, tid, environment, appAccountToken: binding }),
 });
 
 async function bindingOf(who: Owner): Promise<string> {
@@ -171,10 +177,11 @@ describe('the operator pass routes', () => {
   it('answers a pass by id with its marks, never its reference or order key', async () => {
     await start();
     const who = await owner();
-    const id = await buy(who, ios(OTID, TID));
+    const binding = await bindingOf(who);
+    const id = await buy(who, ios(OTID, TID, binding));
     // The same purchase with another transaction, twice an hour apart: one mark, from the first.
     for (let i = 0; i < 2; i += 1) {
-      expect((await activate(who, ios(OTID, TID_2))).json.result).toBe('already-applied');
+      expect((await activate(who, ios(OTID, TID_2, binding))).json.result).toBe('already-applied');
       server.clock.advance(60 * 60 * 1000);
     }
     const reply = await admin(`/admin/passes/${id}`);
@@ -194,7 +201,8 @@ describe('the operator pass routes', () => {
         appliedAt: '2026-09-09T09:00:00.000Z',
         startsAt: '2026-09-09T09:00:00.000Z',
         endsAt: '2027-09-09T09:00:00.000Z',
-        acknowledged: false,
+        // The service always answers iOS acknowledged; its first look is three days on, no later.
+        acknowledged: true,
         verifiedAt: '2026-09-09T09:00:00.000Z',
         nextCheck: '2026-09-12T09:00:00.000Z',
         checkFailures: 0,
@@ -247,8 +255,9 @@ describe('the operator pass routes', () => {
     testIds.sort();
     // A production purchase is not a test pass; marked once another transaction is sent.
     const who = await owner();
-    const production = await buy(who, ios(OTID, TID));
-    expect((await activate(who, ios(OTID, TID_2))).json.result).toBe('already-applied');
+    const binding = await bindingOf(who);
+    const production = await buy(who, ios(OTID, TID, binding));
+    expect((await activate(who, ios(OTID, TID_2, binding))).json.result).toBe('already-applied');
 
     const first = await admin('/admin/passes?filter=test');
     expect(first.status).toBe(200);
@@ -263,7 +272,20 @@ describe('the operator pass routes', () => {
     expect(ids(middle)).toEqual(testIds.slice(48));
     expect(middle.json.nextCursor).toBeNull();
 
+    // A second mark on the same pass: a refund found after a forced lowering goes to review.
+    const lowered = await admin(`/admin/owners/${who.id}`, {
+      method: 'PATCH',
+      body: { plan: 'basic', validUntil: '2027-01-01T00:00:00.000Z', force: true },
+    });
+    expect(lowered.status).toBe(200);
+    stub.respond((call) => ok(call, { state: 'refunded' }));
+    expectError(await activate(await owner(), ios(OTID, TID, binding)), 409, 'pass_revoked');
+    expect(
+      (await admin(`/admin/passes/${production}`)).json.marks.map((m: { kind: string }) => m.kind),
+    ).toEqual(['transaction_differs', 'refund_review']);
+
     const marked = await admin('/admin/passes?filter=marked');
+    // Once, however many marks it carries.
     expect(ids(marked)).toEqual([production]);
     expect(marked.json.nextCursor).toBeNull();
     expect((await admin(`/admin/passes?filter=marked&after=${production}`)).json).toEqual({
@@ -290,10 +312,13 @@ describe('the operator pass routes', () => {
   it('looks a purchase up by order id, token or original transaction id', async () => {
     await start({ testPurchases: 'accept' });
     const who = await owner();
+    const binding = await bindingOf(who);
     const onAndroid = await buy(who, android(TOKEN), { orderId: ORDER });
-    const onIos = await buy(who, ios(OTID, TID));
+    const onIos = await buy(who, ios(OTID, TID, binding));
     const tested = await buy(who, android(TOKEN_2), { environment: 'test', orderId: ORDER_2 });
-    const testedOnIos = await buy(who, ios(OTID_2, TID_3, 'Sandbox'), { environment: 'test' });
+    const testedOnIos = await buy(who, ios(OTID_2, TID_3, binding, 'Sandbox'), {
+      environment: 'test',
+    });
 
     const byOrder = await lookup({ platform: 'android', orderId: ORDER });
     expect(byOrder.status).toBe(200);
@@ -340,6 +365,32 @@ describe('the operator pass routes', () => {
     for (const secret of sent) expect(printed).not.toContain(secret);
   });
 
+  it('looks a purchase up with the product of the platform it names', async () => {
+    // The service always answers club_pass_12m, so in production both CLUB_PASS_PRODUCT_* must
+    // be that. Distinct ids here only guard the club's per-platform derivation of ids and keys;
+    // the answers that name them are ones the service never gives.
+    const products = { ios: 'club_pass_12m_ios', android: 'club_pass_12m_android' };
+    await start({ products });
+    const who = await owner();
+    const binding = await bindingOf(who);
+    stub.respond((call) =>
+      ok(call, { binding, impossibleProductId: products[call.proof!.platform] }),
+    );
+    expect((await activate(who, android(TOKEN))).json.result).toBe('applied');
+    const signedTransaction = appleProof({ otid: OTID, tid: TID, appAccountToken: binding });
+    expect((await activate(who, { platform: 'ios', signedTransaction })).json.result).toBe(
+      'applied',
+    );
+    const onIos = await lookup({ platform: 'ios', originalTransactionId: OTID });
+    expect(onIos.json.passes).toEqual([
+      expect.objectContaining({ platform: 'ios', productId: products.ios }),
+    ]);
+    const onAndroid = await lookup({ platform: 'android', purchaseToken: TOKEN });
+    expect(onAndroid.json.passes).toEqual([
+      expect.objectContaining({ platform: 'android', productId: products.android }),
+    ]);
+  });
+
   it('refuses any other lookup body without echoing it', async () => {
     await start();
     for (const body of [
@@ -350,6 +401,7 @@ describe('the operator pass routes', () => {
       { platform: 'android', orderId: ORDER, purchaseToken: TOKEN },
       { platform: 'android', orderId: ORDER, extra: true },
       { platform: 'android', orderId: '.' },
+      { platform: 'android', orderId: '..' },
       { platform: 'android', orderId: 'GPA 0000' },
       { platform: 'android', orderId: 12345 },
       { platform: 'android', purchaseToken: 'two words' },
@@ -436,8 +488,10 @@ describe('GET /admin/stats passes', () => {
 
     const x = await owner();
     const y = await owner();
+    const z = await owner();
     await buy(x, android(TOKEN));
-    await buy(x, ios(OTID, TID));
+    await buy(x, ios(OTID, TID, await bindingOf(x)));
+    await buy(z, android('fake-purchase-token-0006'));
     await buy(y, android(TOKEN_2));
     // Applied, then refunded: found by the check before a consume.
     expectError(await send(y, android(TOKEN_2, true), { state: 'refunded' }), 409, 'pass_revoked');
@@ -457,6 +511,14 @@ describe('GET /admin/stats passes', () => {
       409,
       'pass_revoked',
     );
+    // One more of each kind on a third contract, so that no two counts are equal.
+    expectError(
+      await send(z, android('fake-purchase-token-0007'), { state: 'refunded' }),
+      409,
+      'pass_revoked',
+    );
+    await buy(z, android('fake-purchase-token-0008'), { environment: 'test' });
+    await buy(z, android('fake-purchase-token-0009'), { environment: 'test' });
     const reply = await admin('/admin/stats');
     expect(reply.status).toBe(200);
     expect(Object.keys(reply.json)).toEqual([
@@ -467,14 +529,14 @@ describe('GET /admin/stats passes', () => {
       'perClub',
     ]);
     expect(reply.json.passes).toEqual({
-      applied: 2,
+      applied: 3,
       revoked: 1,
-      refundedBeforeApplied: 1,
-      test: 2,
+      refundedBeforeApplied: 2,
+      test: 4,
     });
-    expect(reply.json.owners).toMatchObject({ total: 2, basic: 2 });
+    expect(reply.json.owners).toMatchObject({ total: 3, basic: 3 });
     // Statistics read the registry alone: no store call.
-    expect(stub.calls).toHaveLength(7);
+    expect(stub.calls).toHaveLength(11);
     expect(reply.text).not.toContain(ORDER);
   });
 });
