@@ -4,9 +4,10 @@
  * result value instead of throwing: a throw would roll back the whole block, including a revoke
  * that must stay. The route maps the result to its answer only after `atomic` has returned.
  */
+import { hashToken, MEMBER_TOKEN_BYTES, randomToken } from '../auth/tokens.js';
 import type { ApiRequest, ApiResponse } from '../http/api.js';
 import type { JsonObject } from '../http/body.js';
-import { ApiError, invalidRequest, notFound } from '../http/errors.js';
+import { ApiError, invalidRequest, notFound, rateLimited } from '../http/errors.js';
 import type { ManagedConfig } from './api.js';
 import { active } from './floor.js';
 import {
@@ -27,6 +28,8 @@ import {
   nextHourOf,
   previousDayOf,
   previousHourOf,
+  RECOVER_CALLS_PER_DAY,
+  RECOVER_REISSUES_PER_DAY,
   refundPlan,
   type EnabledPassSettings,
   type PassCaps,
@@ -251,6 +254,111 @@ export function takeActivateCounters(
   return { kind: 'taken' };
 }
 
+/** A UTC-day cell, with its neighbours taken from the same instant. */
+const dayTake = (bucket: CounterTake['bucket'], subject: string, now: Date): CounterTake => ({
+  bucket,
+  subject,
+  period: dayOf(now),
+  previous: previousDayOf(now),
+  next: nextDayOf(now),
+});
+
+/** The cell of a contract's key reissues by recovery, in the UTC day of `now`. */
+const reissueKey = (ownerId: string, now: Date): CounterTake =>
+  dayTake('recover-reissues', ownerId, now);
+
+/** A refused count (`overtaken`) or a used-up one: either way the limit answers. */
+const usedUp = (ledger: PassLedger, key: CounterTake, limit: number): boolean =>
+  ledger.overtaken(key) || ledger.count(key) >= limit;
+
+export type RecoverCounterResult =
+  | { kind: 'taken' }
+  | {
+      kind: 'limited';
+      code: 'recover_limited' | 'rate_limited' | 'pass_verification_unavailable';
+    };
+
+/**
+ * What a recovery that will reach the verifier costs, all or nothing, from the arrival time
+ * `now`. A contract whose three reissues of the day are used up is answered before anything is
+ * counted, so the owner hears "tomorrow" rather than spending verification calls. The reissue
+ * itself is counted only where the key is replaced, never here.
+ */
+export function takeRecoverCounters(
+  deps: { ledger: PassLedger; limits: PassCaps },
+  ownerId: string,
+  now: Date,
+): RecoverCounterResult {
+  const { ledger, limits } = deps;
+  const unpaid = !ledger.hasPaidPass(ownerId);
+  const callsKey = dayTake('recover-calls', ownerId, now);
+  const clubKey = dayTake('day', 'recover', now);
+  const unpaidKey = dayTake('day-unpaid', 'recover', now);
+  if (usedUp(ledger, reissueKey(ownerId, now), RECOVER_REISSUES_PER_DAY)) {
+    return { kind: 'limited', code: 'recover_limited' };
+  }
+  if (usedUp(ledger, callsKey, RECOVER_CALLS_PER_DAY))
+    return { kind: 'limited', code: 'rate_limited' };
+  if (usedUp(ledger, clubKey, limits.caps.recover)) {
+    return { kind: 'limited', code: 'pass_verification_unavailable' };
+  }
+  if (unpaid && usedUp(ledger, unpaidKey, limits.unpaid.recover)) {
+    return { kind: 'limited', code: 'pass_verification_unavailable' };
+  }
+  ledger.takeCounters(unpaid ? [callsKey, clubKey, unpaidKey] : [callsKey, clubKey]);
+  return { kind: 'taken' };
+}
+
+export type RecoverResult =
+  | { kind: 'rotated'; applied: boolean; owner: ManagedOwner }
+  | { kind: 'limited' }
+  | { kind: 'revoked' }
+  | { kind: 'not-found' };
+
+/**
+ * A verified purchase of this contract, turned into a new owner key: the pass is applied first
+ * when it is an iOS purchase not yet on the ledger, then the key hash is replaced and the reissue
+ * counted, all in the one block. The counter and the rotation commit together, so a reissue that
+ * fails later, while the clubs are re-keyed, has still used one of the day's reissues. A pass
+ * already on the contract records the store's fresh answer, as `activate` does. `now` is the
+ * request's arrival time. Every return before the rotation writes nothing.
+ */
+export function recoverBody(
+  deps: PassBlockDeps,
+  ownerId: string,
+  v: PassAnswer,
+  sealed: string,
+  order: string | null,
+  tokenHash: string,
+  now: Date,
+): RecoverResult {
+  const { store, ledger } = deps;
+  if (store.owner(ownerId) === null) return { kind: 'not-found' };
+  const reissues = reissueKey(ownerId, now);
+  if (usedUp(ledger, reissues, RECOVER_REISSUES_PER_DAY)) return { kind: 'limited' };
+  const row = ledger.pass(v.id);
+  let applied: boolean;
+  if (row !== null) {
+    if (row.state === 'revoked') return { kind: 'revoked' };
+    if (row.ownerId !== ownerId) return { kind: 'not-found' };
+    // No return follows: the update commits with the rotation or not at all.
+    ledger.touchApplied(row.id, v.acknowledged, now.toISOString());
+    applied = false;
+  } else if (v.platform === 'android') {
+    // An Android contract is found only through a row it already holds.
+    return { kind: 'not-found' };
+  } else {
+    const result = applyBody(deps, ownerId, v, sealed, order, now);
+    if (result.kind === 'revoked') return { kind: 'revoked' };
+    // Never names another contract: a binding that does not match is simply not found.
+    if (result.kind !== 'applied') return { kind: 'not-found' };
+    applied = true;
+  }
+  const owner = store.rotateOwnerToken(ownerId, tokenHash);
+  ledger.takeCounters([reissues]);
+  return { kind: 'rotated', applied, owner };
+}
+
 // ---------------------------------------------------------------------------------------------
 // Routes
 // ---------------------------------------------------------------------------------------------
@@ -278,6 +386,16 @@ export interface PassContext {
   withClubMutation: <T>(clubId: string, action: () => Promise<T>) => Promise<T>;
   atomic: Atomic;
   unpaidAddressLimiter: AddressLimiter;
+  /** `recover`'s per-sender limiter, asked before anything else on every recovery. */
+  recoverLimiter: AddressLimiter;
+  /**
+   * The operator rotation's reissue (`api.ts`). `rotate` names the new key and returns the
+   * rotated owner row; it replaces the key hash only for a caller that has not already done so.
+   */
+  reissueOwnerKey(
+    ownerId: string,
+    rotate: () => { owner: ManagedOwner; tokenHash: string; ownerToken: string },
+  ): Promise<{ owner: ManagedOwner; replaced: boolean; ownerToken: string }>;
   request: ApiRequest;
   json(status: number, body: unknown): ApiResponse;
   ownerAuth(): ManagedOwner;
@@ -473,6 +591,44 @@ async function compareTransaction(
   ).kind;
 }
 
+/** One call to the verification service about a proof, and what its answer must agree with. */
+function verify(
+  verifier: PassFetch,
+  settings: EnabledPassSettings,
+  kind: 'activate' | 'preconsume' | 'recover',
+  proof: PassProof,
+): Promise<VerifierOutcome> {
+  // Sent again from the parsed fields, so nothing the service does not know (preconsume) travels.
+  const call: PassVerifierRequest =
+    proof.platform === 'ios'
+      ? {
+          v: 1,
+          kind,
+          proof: { platform: 'ios', signedTransaction: proof.signedTransaction },
+        }
+      : { v: 1, kind, proof: { platform: 'android', purchaseToken: proof.purchaseToken } };
+  const expected: VerifierExpectation =
+    proof.platform === 'ios'
+      ? {
+          platform: 'ios',
+          productId: settings.products.ios,
+          reference: proof.apple.transactionId,
+          idReference: proof.apple.originalTransactionId,
+        }
+      : {
+          platform: 'android',
+          productId: settings.products.android,
+          reference: proof.purchaseToken,
+          idReference: proof.purchaseToken,
+        };
+  return callVerifier(
+    verifier,
+    { target: settings.target, secret: settings.secret },
+    call,
+    expected,
+  );
+}
+
 /**
  * `POST /passes/activate`: a store purchase applied to this contract. Every unit an attempt costs
  * is taken before the verification service is asked and is never handed back, whatever it
@@ -510,35 +666,7 @@ export async function activatePass(ctx: PassContext): Promise<ApiResponse> {
     throw counted.code === 'rate_limited' ? attemptsLimited() : verificationUnavailable();
   }
 
-  // Sent again from the parsed fields, so nothing the service does not know (preconsume) travels.
-  const call: PassVerifierRequest =
-    proof.platform === 'ios'
-      ? {
-          v: 1,
-          kind,
-          proof: { platform: 'ios', signedTransaction: proof.signedTransaction },
-        }
-      : { v: 1, kind, proof: { platform: 'android', purchaseToken: proof.purchaseToken } };
-  const expected: VerifierExpectation =
-    proof.platform === 'ios'
-      ? {
-          platform: 'ios',
-          productId: settings.products.ios,
-          reference: proof.apple.transactionId,
-          idReference: proof.apple.originalTransactionId,
-        }
-      : {
-          platform: 'android',
-          productId: settings.products.android,
-          reference: proof.purchaseToken,
-          idReference: proof.purchaseToken,
-        };
-  const outcome = await callVerifier(
-    verifier,
-    { target: settings.target, secret: settings.secret },
-    call,
-    expected,
-  );
+  const outcome = await verify(verifier, settings, kind, proof);
   if (outcome.kind !== 'answer') throw failure(outcome);
   const v = outcome.v;
   // Before the state: a refused test purchase writes nothing, not even a refund.
@@ -586,6 +714,157 @@ export async function activatePass(ctx: PassContext): Promise<ApiResponse> {
       // The same answer as a key that no longer authenticates: the contract is simply gone.
       throw new ApiError(401, 'unauthorized', 'a valid owner access key is required');
   }
+}
+
+const passNotFound = (): ApiError =>
+  new ApiError(404, 'pass_not_found', 'no contract can be recovered with this purchase');
+const proofStale = (): ApiError =>
+  new ApiError(409, 'pass_proof_stale', 'the proof is older than this service accepts');
+const recoverLimited = (): ApiError =>
+  new ApiError(429, 'recover_limited', 'this contract has no key reissues left today');
+
+const UPPER_UUID = /^[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}$/;
+
+/**
+ * The contract a proof names, read before anything is counted, or an answer instead. An iOS proof
+ * is looked up by the binding it carries only: the pass ledger says nothing about an iOS purchase
+ * until the store has verified it. An Android contract is the one an applied row names; a
+ * refunded row is refused at once, since no store answer could make it recoverable.
+ */
+function recoverTarget(
+  ledger: PassLedger,
+  proof: PassProof,
+  products: Readonly<Record<PassPlatform, string>>,
+): string {
+  if (proof.platform === 'ios') {
+    const binding = proof.apple.appAccountToken;
+    const ownerId =
+      binding === null || !UPPER_UUID.test(binding) ? null : ledger.ownerByBinding(binding);
+    if (ownerId === null) throw passNotFound();
+    return ownerId;
+  }
+  const rows = (['production', 'test'] as const)
+    .map((environment) =>
+      ledger.pass(candidateId('android', environment, products.android, proof.purchaseToken)),
+    )
+    .filter((row): row is PassRow => row !== null);
+  if (rows.some((row) => row.state === 'revoked')) throw passRevoked();
+  // A detached row (its contract deleted) names nobody to recover.
+  const owned = rows.find((row) => row.state === 'applied' && row.ownerId !== null);
+  if (owned === undefined || owned.ownerId === null) throw passNotFound();
+  return owned.ownerId;
+}
+
+/**
+ * `POST /passes/recover` (managed-clubs.md「パスの API」, §9「鍵をなくしたとき」): no key, only a
+ * store purchase proof, and the contract it belongs to gets a new owner key — the operator
+ * rotation's reissue, so the old owner key and the holder's member keys in every club die.
+ * Never 401: the caller has no key to be told about. The new key appears in the 200 body only.
+ */
+export async function recoverPass(ctx: PassContext): Promise<ApiResponse> {
+  const { ledger, request } = ctx;
+  const now = request.now;
+  if (!ctx.recoverLimiter.allow(addressKey(request.clientIp), now.getTime())) throw rateLimited();
+  const on = passesOn(ctx);
+  if (on === null) throw passesDisabled();
+  const { settings, verifier } = on;
+  const input = await ctx.readBody(PASS_BODY_BYTES);
+  const proof = parseProof(input, { allowPreconsume: false });
+  if (proof.platform === 'ios') {
+    const signedDate = proof.apple.signedDate;
+    if (signedDate === null) throw purchaseInvalid();
+    if (settings.proofHours > 0 && signedDate < now.getTime() - settings.proofHours * 3_600_000) {
+      throw proofStale();
+    }
+  }
+  const ownerId = recoverTarget(ledger, proof, settings.products);
+
+  const counted = ctx.atomic(() =>
+    takeRecoverCounters({ ledger, limits: settings.limits }, ownerId, now),
+  );
+  if (counted.kind === 'limited') {
+    if (counted.code === 'recover_limited') throw recoverLimited();
+    throw counted.code === 'rate_limited' ? attemptsLimited() : verificationUnavailable();
+  }
+
+  const outcome = await verify(verifier, settings, 'recover', proof);
+  if (outcome.kind !== 'answer') {
+    // The store does not know the purchase, so nothing can be recovered with it.
+    if (outcome.kind === 'error' && outcome.code === 'purchase-not-found') throw passNotFound();
+    throw failure(outcome);
+  }
+  const v = outcome.v;
+  if (v.environment === 'test' && !settings.testPurchases) throw purchaseInvalid();
+  const order = v.orderId === null ? null : orderKey(settings.sealingSecret, v.orderId);
+  if (v.state === 'refunded') {
+    ctx.atomic(() => revokeBody(ctx, v, order, now));
+    throw passRevoked();
+  }
+  // Nothing about a pending purchase is kept; the call stays counted.
+  if (v.state === 'pending') throw passNotFound();
+  // Only the verified binding decides, and a mismatch never says which contract holds it.
+  if (v.binding === null || v.binding !== ledger.bindingOf(ownerId)) throw passNotFound();
+
+  const sealed = await sealReference(v.reference, v.id, settings.sealingSecret);
+  const ownerToken = randomToken(MEMBER_TOKEN_BYTES);
+  const tokenHash = hashToken(ctx.config.secret, ownerToken);
+  const result = ctx.atomic(() => recoverBody(ctx, ownerId, v, sealed, order, tokenHash, now));
+  switch (result.kind) {
+    case 'limited':
+      throw recoverLimited();
+    case 'revoked':
+      throw passRevoked();
+    case 'not-found':
+      throw passNotFound();
+    case 'rotated':
+      break;
+  }
+  const rotated = result.owner;
+  // Started with no await after the block, so no other rotation can come between the two. The
+  // block has already replaced the key hash; `rotate` only names the new key to the loop.
+  try {
+    await ctx.reissueOwnerKey(ownerId, () => ({ owner: rotated, tokenHash, ownerToken }));
+  } catch (error) {
+    // A club already holding a newer credential version refuses this one: another rotation won,
+    // which the registry shows on both runtimes (an error from a Durable Object loses its class).
+    if (keyReplaced(ctx, ownerId, tokenHash)) throw verificationUnavailable();
+    // The caller has no key, so a refusal must never read as one about a key.
+    if (error instanceof ApiError && error.status === 401) {
+      throw new Error('a club refused the reissued owner key', { cause: error });
+    }
+    throw error;
+  }
+  if (!result.applied && proof.platform === 'ios') {
+    // The pass was already on the contract: compare its transaction, as the light path of
+    // activate does, so the operator hears of a second one. The answer does not depend on it.
+    const row = ledger.pass(v.id);
+    if (row !== null) {
+      await compareTransaction(
+        ctx,
+        ownerId,
+        row,
+        proof.apple.transactionId,
+        settings.sealingSecret,
+      );
+    }
+  }
+  // Read last, with no await before the answer: a key another rotation replaced meanwhile, here
+  // or at any await above, is never shown.
+  const current = ctx.store.owner(ownerId);
+  if (current === null || current.tokenHash !== tokenHash) throw verificationUnavailable();
+  return ctx.json(200, {
+    v: 1,
+    result: 'recovered',
+    applied: result.applied,
+    ownerToken,
+    owner: ctx.ownerShape(current),
+  });
+}
+
+/** Whether the contract is still there and holds a key other than the one issued as `tokenHash`. */
+function keyReplaced(ctx: PassContext, ownerId: string, tokenHash: string): boolean {
+  const current = ctx.store.owner(ownerId);
+  return current !== null && current.tokenHash !== tokenHash;
 }
 
 // ---------------------------------------------------------------------------------------------

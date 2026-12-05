@@ -49,6 +49,7 @@ import {
   forceRequired,
   getPasses,
   passStats,
+  recoverPass,
   renewOwnerGuarded,
   type PassContext,
 } from './passRoutes.js';
@@ -160,6 +161,9 @@ export function createManagedApi(options: {
   const ownerLimiter = new RateLimiter(60, 60_000);
   const publicLimiter = new RateLimiter(60, 60_000);
   const trialLimiter = new RateLimiter(10, 60_000);
+  // Owner key recovery needs no key, so its sender is all there is to count in front of the
+  // tables; keyed by `addressKey`, so one IPv6 subscriber's /64 is one sender.
+  const recoverLimiter = new RateLimiter(10, 60_000);
   // Contracts without a paid pass: verification attempts per client address, beside the tables'
   // own counts. Memory only, so the tables, not this, are what survives a restart.
   const unpaidAddressLimiter = new RateLimiter(UNPAID_ADDRESS_PER_HOUR, 3_600_000);
@@ -192,6 +196,39 @@ export function createManagedApi(options: {
       release();
       if (clubMutations.get(clubId) === current) clubMutations.delete(clubId);
     }
+  };
+
+  /**
+   * A new owner key, shared by the operator's rotation and a recovery with a purchase. `rotate`
+   * names the new key and returns the rotated owner row; it replaces the registry's key hash (the
+   * old owner key dies there and then) only for a caller that has not already done so. Each
+   * ready club then learns the new credential version, so the holder's old member key dies too.
+   * A club the loop does not reach applies the version at its next forwarded request.
+   * `replaced` is true when another rotation won while the clubs were being re-keyed: the key
+   * issued here no longer works and must not be shown.
+   */
+  const reissueOwnerKey = async (
+    ownerId: string,
+    rotate: () => { owner: ManagedOwner; tokenHash: string; ownerToken: string },
+  ): Promise<{ owner: ManagedOwner; replaced: boolean; ownerToken: string }> => {
+    const { owner: rotated, tokenHash, ownerToken } = rotate();
+    for (const club of store.clubs(ownerId)) {
+      if (club.status !== 'ready') continue;
+      await withClubMutation(club.id, () =>
+        transport.rekeyOwner(club.id, {
+          memberToken: managedMemberToken(
+            config.secret,
+            ownerId,
+            club.id,
+            rotated.credentialVersion,
+          ),
+          version: rotated.credentialVersion,
+          maxMembers: planOf(rotated.plan).maxMembersPerClub,
+        }),
+      );
+    }
+    const current = store.owner(ownerId)!;
+    return { owner: current, replaced: current.tokenHash !== tokenHash, ownerToken };
   };
 
   return {
@@ -604,29 +641,19 @@ export function createManagedApi(options: {
             });
           }
           if (method === 'POST' && adminOwner[2] !== undefined) {
-            const ownerToken = randomToken(MEMBER_TOKEN_BYTES);
-            const tokenHash = hashToken(config.secret, ownerToken);
-            const rotated = store.rotateOwnerToken(owner.id, tokenHash);
-            for (const club of store.clubs(owner.id)) {
-              if (club.status !== 'ready') continue;
-              await withClubMutation(club.id, () =>
-                transport.rekeyOwner(club.id, {
-                  memberToken: managedMemberToken(
-                    config.secret,
-                    owner.id,
-                    club.id,
-                    rotated.credentialVersion,
-                  ),
-                  version: rotated.credentialVersion,
-                  maxMembers: planOf(rotated.plan).maxMembersPerClub,
-                }),
-              );
-            }
-            const current = store.owner(owner.id)!;
-            if (current.tokenHash !== tokenHash) {
+            const id = owner.id;
+            const reissued = await reissueOwnerKey(id, () => {
+              const ownerToken = randomToken(MEMBER_TOKEN_BYTES);
+              const tokenHash = hashToken(config.secret, ownerToken);
+              return { owner: store.rotateOwnerToken(id, tokenHash), tokenHash, ownerToken };
+            });
+            if (reissued.replaced) {
               throw unauthorized('the generated access key has already been replaced');
             }
-            return json(200, { owner: ownerShape(current, request.now), ownerToken });
+            return json(200, {
+              owner: ownerShape(reissued.owner, request.now),
+              ownerToken: reissued.ownerToken,
+            });
           }
           if (method === 'GET' && adminOwner[2] === undefined) {
             return json(200, { owner: ownerShape(owner, request.now) });
@@ -649,6 +676,8 @@ export function createManagedApi(options: {
                 withClubMutation,
                 atomic: passes.ledger.atomic,
                 unpaidAddressLimiter,
+                recoverLimiter,
+                reissueOwnerKey,
                 request,
                 json,
                 ownerAuth,
@@ -665,6 +694,8 @@ export function createManagedApi(options: {
           if (method === 'GET' && path === `${MANAGED_PREFIX}/passes`) return getPasses(context());
           if (method === 'POST' && path === `${MANAGED_PREFIX}/passes/activate`)
             return await activatePass(context());
+          if (method === 'POST' && path === `${MANAGED_PREFIX}/passes/recover`)
+            return await recoverPass(context());
         }
         if (context !== null && path.startsWith(`${MANAGED_PREFIX}/admin/passes`)) {
           if (method === 'GET' && path === `${MANAGED_PREFIX}/admin/passes`)
