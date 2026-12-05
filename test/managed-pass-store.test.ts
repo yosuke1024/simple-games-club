@@ -33,12 +33,15 @@ import {
 import {
   applyBody,
   lightPathBody,
+  recoverBody,
   revokeBody,
   takeActivateCounters,
+  takeRecoverCounters,
   type PassBlockDeps,
 } from '../src/managed/passRoutes.js';
 import type { PassAnswer, PassFetch } from '../src/managed/passVerifier.js';
 import { ManagedStore, type ManagedOwner } from '../src/managed/store.js';
+import { ManagedTenant, type ManagedTransport } from '../src/managed/tenant.js';
 import {
   MANAGED_ADMIN_KEY,
   MANAGED_SECRET,
@@ -1519,10 +1522,10 @@ function heldUpload(): Upload {
 
 /**
  * The managed API with the same parts `createNodeManaged` gives it, built here so a test can
- * reach the registry driver and the moment before each block. Tenants are never reached: these
- * contracts open no club.
+ * reach the registry driver and the moment before each block. Tenants are never reached unless a
+ * test hands in its own transport: these contracts open no club.
  */
-async function routeApp(): Promise<RouteApp> {
+async function routeApp(options: { transport?: ManagedTransport } = {}): Promise<RouteApp> {
   const stub = await startPassStub();
   const dataDir = mkdtempSync(join(dir, 'app-'));
   const managed = { secret: MANAGED_SECRET, adminKey: MANAGED_ADMIN_KEY, corsOrigins: [] };
@@ -1559,7 +1562,7 @@ async function routeApp(): Promise<RouteApp> {
     store,
     config: managed,
     passes,
-    transport: {
+    transport: options.transport ?? {
       initialize: async () => unreachable(),
       connect: async () => unreachable(),
       describe: async () => unreachable(),
@@ -1589,7 +1592,12 @@ async function routeApp(): Promise<RouteApp> {
       const upload = init.upload;
       const request: ApiRequest = {
         method,
-        url: new URL(`http://club.test/api/v1/managed${path}`),
+        // A club's own routes are reached through the registry, as an app reaches them.
+        url: new URL(
+          /^\/clubs\/[^/]+\/api\//.test(path)
+            ? `http://club.test${path}`
+            : `http://club.test/api/v1/managed${path}`,
+        ),
         header: (name) => headers[name],
         body: {
           contentLength: String(bytes.byteLength),
@@ -2513,5 +2521,552 @@ describe('the managed API built without a ledger', () => {
     });
     expect(lowered.status).toBe(200);
     expect(lowered.json.owner.validUntil).toBe('2026-12-01T00:00:00.000Z');
+  });
+});
+
+// ---------------------------------------------------------------------------------------------
+// Owner key recovery: its counters, its block, and the route on a registry file with clubs.
+// ---------------------------------------------------------------------------------------------
+
+describe('the recover counters block', () => {
+  const NOW = at('2026-03-01T10:20:00Z');
+  const DAY = '2026-03-01';
+  const limits = capsFor(100);
+
+  const take = (reg: Registry, ownerId: string, now = NOW) =>
+    reg.atomic(() => takeRecoverCounters({ ledger: reg.ledger, limits }, ownerId, now));
+  const fill = (reg: Registry, key: CounterKey, count: number) =>
+    reg.driver.run(
+      'INSERT INTO managed_pass_counters (bucket, subject, period, count) VALUES (?, ?, ?, ?)',
+      key.bucket,
+      key.subject,
+      key.period,
+      count,
+    );
+  const reissues = (id: string, period = DAY): CounterKey => ({
+    bucket: 'recover-reissues',
+    subject: id,
+    period,
+  });
+  const calls = (id: string, period = DAY): CounterKey => ({
+    bucket: 'recover-calls',
+    subject: id,
+    period,
+  });
+  const club = (period = DAY): CounterKey => ({ bucket: 'day', subject: 'recover', period });
+  const unpaid = (period = DAY): CounterKey => ({
+    bucket: 'day-unpaid',
+    subject: 'recover',
+    period,
+  });
+
+  const LIMITS = [
+    ['the reissues of the day', 'recover_limited', (id: string) => reissues(id), 3],
+    ['the verification calls of the day', 'rate_limited', (id: string) => calls(id), 10],
+    ['the club day cap', 'pass_verification_unavailable', () => club(), 90],
+    ['the unpaid share', 'pass_verification_unavailable', () => unpaid(), 30],
+  ] as const;
+
+  it.each(LIMITS)('refuses at %s, writing nothing', (_name, code, key, limit) => {
+    const below = registry();
+    const counted = addOwner(below);
+    fill(below, key(counted.id), limit - 1);
+    expect(take(below, counted.id)).toEqual({ kind: 'taken' });
+    const reg = registry();
+    const owner = addOwner(reg);
+    fill(reg, key(owner.id), limit);
+    const before = counters(reg.driver);
+    expect(take(reg, owner.id)).toEqual({ kind: 'limited', code });
+    expect(counters(reg.driver)).toEqual(before);
+  });
+
+  // A request that arrived before a boundary and is counted after its bucket moved two days on
+  // may find its own day's rows gone; each key is refused with its own answer.
+  it.each(LIMITS)(
+    'refuses at %s when its bucket already counts two days on, writing nothing',
+    (_name, code, key) => {
+      const reg = registry();
+      const owner = addOwner(reg);
+      const other = addOwner(reg);
+      fill(reg, { ...key(other.id), period: '2026-03-03' }, 1);
+      const before = counters(reg.driver);
+      expect(take(reg, owner.id)).toEqual({ kind: 'limited', code });
+      expect(counters(reg.driver)).toEqual(before);
+    },
+  );
+
+  it('answers in the fixed order when several limits are reached together', () => {
+    const reg = registry();
+    const owner = addOwner(reg);
+    fill(reg, unpaid(), 30);
+    expect(take(reg, owner.id)).toMatchObject({ code: 'pass_verification_unavailable' });
+    fill(reg, club(), 90);
+    expect(take(reg, owner.id)).toMatchObject({ code: 'pass_verification_unavailable' });
+    fill(reg, calls(owner.id), 10);
+    expect(take(reg, owner.id)).toMatchObject({ code: 'rate_limited' });
+    fill(reg, reissues(owner.id), 3);
+    expect(take(reg, owner.id)).toMatchObject({ code: 'recover_limited' });
+  });
+
+  it('takes the calls, the day and the unpaid share of an unpaid contract, never a reissue', () => {
+    const reg = registry();
+    const owner = addOwner(reg);
+    expect(take(reg, owner.id)).toEqual({ kind: 'taken' });
+    expect(counters(reg.driver)).toEqual([
+      { bucket: 'day', subject: 'recover', period: DAY, count: 1 },
+      { bucket: 'day-unpaid', subject: 'recover', period: DAY, count: 1 },
+      { bucket: 'recover-calls', subject: owner.id, period: DAY, count: 1 },
+    ]);
+  });
+
+  it('leaves the unpaid share to contracts without an applied production pass', () => {
+    const reg = registry();
+    const owner = addOwner(reg);
+    apply(reg, owner, android(TOKEN, bindingOf(owner)), '2026-02-01T00:00:00Z');
+    fill(reg, unpaid(), 30);
+    expect(take(reg, owner.id)).toEqual({ kind: 'taken' });
+    expect(reg.ledger.count(unpaid())).toBe(30);
+    expect(reg.ledger.count(club())).toBe(1);
+  });
+});
+
+describe('the recover block', () => {
+  const NOW = '2026-03-01T10:20:00Z';
+  const HASH = 'recovered-token-hash';
+  const reissued = (reg: Registry, id: string) =>
+    reg.ledger.count({ bucket: 'recover-reissues', subject: id, period: '2026-03-01' });
+  const run = (reg: Registry, ownerId: string, v: PassAnswer, now = NOW) =>
+    reg.atomic(() => recoverBody(reg, ownerId, v, SEALED, null, HASH, at(now)));
+
+  it('applies an iOS purchase not yet on the ledger, rotates the key and counts the reissue', () => {
+    const reg = registry();
+    const owner = addOwner(reg);
+    const v = ios(OTID, TID, bindingOf(owner));
+    const result = run(reg, owner.id, v);
+    expect(result).toMatchObject({ kind: 'rotated', applied: true });
+    expect(reg.store.owner(owner.id)).toMatchObject({
+      tokenHash: HASH,
+      credentialVersion: 2,
+      plan: 'basic',
+    });
+    expect(reg.ledger.pass(v.id)?.state).toBe('applied');
+    expect(reissued(reg, owner.id)).toBe(1);
+    // The pass already there: nothing applied again, another reissue.
+    expect(run(reg, owner.id, v)).toMatchObject({ kind: 'rotated', applied: false });
+    expect(reg.ledger.passesOf(owner.id)).toHaveLength(1);
+    expect(reissued(reg, owner.id)).toBe(2);
+  });
+
+  it.each([
+    [
+      // Its reissues used up too, so only the re-read of the contract can answer not-found.
+      'a contract deleted meanwhile',
+      (reg: Registry) => {
+        reg.driver.run(
+          `INSERT INTO managed_pass_counters VALUES ('recover-reissues', 'o_missing000001', '2026-03-01', 3)`,
+        );
+        return { id: 'o_missing000001', v: ios(OTID, TID, null) };
+      },
+      'not-found',
+    ],
+    [
+      'the three reissues used',
+      (reg: Registry) => {
+        const owner = addOwner(reg);
+        reg.driver.run(
+          `INSERT INTO managed_pass_counters VALUES ('recover-reissues', ?, '2026-03-01', 3)`,
+          owner.id,
+        );
+        return { id: owner.id, v: ios(OTID, TID, bindingOf(owner)) };
+      },
+      'limited',
+    ],
+    [
+      'a reissue bucket two days on',
+      (reg: Registry) => {
+        const owner = addOwner(reg);
+        reg.driver.run(
+          `INSERT INTO managed_pass_counters VALUES ('recover-reissues', 'o_other0000001', '2026-03-03', 1)`,
+        );
+        return { id: owner.id, v: ios(OTID, TID, bindingOf(owner)) };
+      },
+      'limited',
+    ],
+    [
+      'a revoked row',
+      (reg: Registry) => {
+        const owner = addOwner(reg);
+        const v = android(TOKEN, bindingOf(owner));
+        apply(reg, owner, v, '2026-02-01T00:00:00Z');
+        reg.atomic(() => revokeBody(reg, v.id, null, at('2026-02-02T00:00:00Z')));
+        return { id: owner.id, v };
+      },
+      'revoked',
+    ],
+    [
+      'a row on another contract',
+      (reg: Registry) => {
+        const holder = addOwner(reg);
+        const v = android(TOKEN, bindingOf(holder));
+        apply(reg, holder, v, '2026-02-01T00:00:00Z');
+        return { id: addOwner(reg).id, v };
+      },
+      'not-found',
+    ],
+    [
+      'an Android purchase with no row',
+      (reg: Registry) => {
+        const owner = addOwner(reg);
+        return { id: owner.id, v: android(TOKEN, bindingOf(owner)) };
+      },
+      'not-found',
+    ],
+    [
+      'an iOS purchase bound to another contract',
+      (reg: Registry) => {
+        const other = addOwner(reg);
+        return { id: addOwner(reg).id, v: ios(OTID, TID, bindingOf(other)) };
+      },
+      'not-found',
+    ],
+  ] as const)('writes nothing for %s', (_name, setup, kind) => {
+    const reg = registry();
+    const { id, v } = setup(reg);
+    const owners = reg.driver.all('SELECT * FROM managed_owners ORDER BY id');
+    const passes = reg.driver.all('SELECT * FROM managed_passes ORDER BY id');
+    const before = counters(reg.driver);
+    expect(run(reg, id, v)).toEqual({ kind });
+    expect(reg.driver.all('SELECT * FROM managed_owners ORDER BY id')).toEqual(owners);
+    expect(reg.driver.all('SELECT * FROM managed_passes ORDER BY id')).toEqual(passes);
+    expect(counters(reg.driver)).toEqual(before);
+  });
+
+  it('rolls the rotation, the applied pass and the contract back with the reissue count that failed', () => {
+    const { db } = open();
+    let fail = true;
+    const driver = forwarding(db.driver);
+    driver.run = (sql, ...params) => {
+      if (fail && sql.startsWith('INSERT INTO managed_pass_counters'))
+        throw new Error('simulated failure');
+      db.driver.run(sql, ...params);
+    };
+    const store = new ManagedStore(driver);
+    const ledger = new PassLedger(driver, nodeAtomic(driver));
+    const reg: Registry = { driver, path: '', store, ledger, atomic: ledger.atomic };
+    const owner = addOwner(reg);
+    const v = ios(OTID, TID, bindingOf(owner));
+    expect(() => run(reg, owner.id, v)).toThrow('simulated failure');
+    expect(store.owner(owner.id)).toMatchObject({
+      tokenHash: owner.tokenHash,
+      credentialVersion: 1,
+      plan: 'trial',
+      validUntil: null,
+    });
+    expect(ledger.pass(v.id)).toBeNull();
+    expect(counters(driver)).toEqual([]);
+    fail = false;
+    expect(run(reg, owner.id, v)).toMatchObject({ kind: 'rotated', applied: true });
+  });
+});
+
+/** One tenant per club on its own in-memory database, behind a transport a test can steer. */
+function tenantTransport() {
+  const tenants = new Map<string, ManagedTenant>();
+  const config = {
+    setupKey: null,
+    secret: MANAGED_SECRET,
+    corsOrigins: [],
+    openJoin: false,
+    hosting: { provider: 'managed', manageUrl: null },
+  };
+  const tenant = (id: string): ManagedTenant => {
+    let value = tenants.get(id);
+    if (value === undefined) {
+      const { db } = open(':memory:');
+      value = new ManagedTenant(db.driver, config);
+      tenants.set(id, value);
+    }
+    return value;
+  };
+  const state = {
+    rekeys: 0,
+    /** Runs before each re-key with its number from 1; it may wait or throw. */
+    onRekey: null as ((n: number) => Promise<void>) | null,
+    transport: {
+      initialize: async (input) => tenant(input.club.id).initialize(input),
+      connect: async (id, credential) => tenant(id).connect(credential),
+      describe: async (id) => tenant(id).describe(),
+      rekeyOwner: async (id, credential) => {
+        state.rekeys += 1;
+        if (state.onRekey !== null) await state.onRekey(state.rekeys);
+        tenant(id).rekeyOwner(credential);
+      },
+      authorizeOwner: async (id, token, credential) => tenant(id).authorizeOwner(token, credential),
+      admits: async (id, requestId, now) => tenant(id).approvalAdmits(requestId, now),
+      request: async (id, request, credential) => tenant(id).handle(request, credential),
+    } satisfies ManagedTransport,
+  };
+  return state;
+}
+
+describe('the recover route on a registry file', () => {
+  let app: RouteApp;
+  let tenants: ReturnType<typeof tenantTransport>;
+  let serial = 0;
+  let address = 0;
+
+  beforeEach(async () => {
+    tenants = tenantTransport();
+    app = await routeApp({ transport: tenants.transport });
+  });
+  afterEach(async () => {
+    await app.close();
+    expect(app.stub.problems).toEqual([]);
+  });
+
+  const ip = () => {
+    address += 1;
+    return `198.51.100.${address % 250}`;
+  };
+
+  /** A contract holding an applied Android purchase of `token`. */
+  async function paidOwner(token = TOKEN): Promise<{ id: string; token: string }> {
+    serial += 1;
+    const created = await app.call('POST', '/admin/owners', {
+      token: MANAGED_ADMIN_KEY,
+      body: { reference: `recover_owner_${serial}`, plan: 'trial', validUntil: null },
+    });
+    expect(created.status).toBe(201);
+    const who = { id: String(created.json.owner.id), token: String(created.json.ownerToken) };
+    const binding = String((await app.call('GET', '/passes', { token: who.token })).json.binding);
+    app.stub.respond((call) => ok(call, { binding }));
+    const applied = await app.call('POST', '/passes/activate', {
+      token: who.token,
+      body: { platform: 'android', purchaseToken: token },
+      ip: ip(),
+    });
+    expect(applied.json.result).toBe('applied');
+    return who;
+  }
+
+  async function newClub(who: { token: string }, clientId: string) {
+    const reply = await app.call('POST', '/clubs', {
+      token: who.token,
+      body: { name: 'Family', nickname: 'Host', clientId },
+    });
+    expect(reply.status).toBe(201);
+    return { id: String(reply.json.club.id), memberToken: String(reply.json.memberToken) };
+  }
+
+  const recover = (token = TOKEN) =>
+    app.call('POST', '/passes/recover', {
+      body: { platform: 'android', purchaseToken: token },
+      ip: ip(),
+    });
+  const reissues = (id: string, period = '2026-09-09') =>
+    app.deps.ledger.count({ bucket: 'recover-reissues', subject: id, period });
+
+  it('answers 500 for a re-key that fails midway, has used one reissue, and a resend finishes it', async () => {
+    const who = await paidOwner();
+    const first = await newClub(who, 'recover-club-1');
+    const second = await newClub(who, 'recover-club-2');
+    tenants.rekeys = 0;
+    tenants.onRekey = async (n) => {
+      if (n === 2) throw new Error('unavailable');
+    };
+    const failed = await recover();
+    expect(failed.status).toBe(500);
+    expect(failed.json).toEqual({ error: { code: 'internal_error', message: 'internal error' } });
+    expect(reissues(who.id)).toBe(1);
+    // The old owner key died with the registry hash; the club the loop did not reach refuses
+    // the holder's old member key at its next forwarded request, as the first one does.
+    expect((await app.call('GET', '/owner', { token: who.token })).status).toBe(401);
+    for (const club of [second, first]) {
+      expect(
+        (await app.call('GET', `/clubs/${club.id}/api/v1/club`, { token: club.memberToken }))
+          .status,
+      ).toBe(401);
+    }
+    tenants.onRekey = null;
+    const again = await recover();
+    expect(again.status).toBe(200);
+    expect(reissues(who.id)).toBe(2);
+    const fresh = String(again.json.ownerToken);
+    for (const club of [first, second]) {
+      const connected = await app.call('POST', `/clubs/${club.id}/connect`, {
+        token: fresh,
+        body: {},
+      });
+      expect(connected.status).toBe(200);
+    }
+  });
+
+  it('answers 503, never 401, when the operator rotates the key while the clubs are re-keyed', async () => {
+    const who = await paidOwner();
+    await newClub(who, 'recover-club-1');
+    let reached = (): void => {};
+    const reachedRekey = new Promise<void>((resolve) => {
+      reached = resolve;
+    });
+    let resume = (): void => {};
+    const resumed = new Promise<void>((resolve) => {
+      resume = resolve;
+    });
+    tenants.rekeys = 0;
+    tenants.onRekey = async (n) => {
+      if (n !== 1) return;
+      reached();
+      await resumed;
+    };
+    const recovering = recover();
+    await reachedRekey;
+    // The rotation replaces the hash at once and then waits behind the held club.
+    const rotating = app.call('POST', `/admin/owners/${who.id}/rotate-token`, {
+      token: MANAGED_ADMIN_KEY,
+    });
+    resume();
+    const reply = await recovering;
+    expect(reply.status).toBe(503);
+    expect(reply.json.error.code).toBe('pass_verification_unavailable');
+    expect(reply.json.ownerToken).toBeUndefined();
+    const rotated = await rotating;
+    expect(rotated.status).toBe(200);
+    expect(
+      (await app.call('GET', '/owner', { token: String(rotated.json.ownerToken) })).status,
+    ).toBe(200);
+    expect(reissues(who.id)).toBe(1);
+  });
+
+  it('counts the reissue of a recovery held across 00:00 UTC in the day it arrived in', async () => {
+    const x = await paidOwner(TOKEN);
+    const y = await paidOwner(TOKEN_2);
+    const bindings = new Map<string, string>();
+    for (const who of [x, y]) {
+      bindings.set(
+        who.id,
+        String((await app.call('GET', '/passes', { token: who.token })).json.binding),
+      );
+    }
+    const byToken: Record<string, string> = {
+      [TOKEN]: bindings.get(x.id)!,
+      [TOKEN_2]: bindings.get(y.id)!,
+    };
+    app.stub.respond((call) => ok(call, { binding: byToken[call.proof?.purchaseToken ?? ''] }));
+    app.now = new Date('2026-09-09T23:59:59.000Z');
+    app.stub.hold();
+    const before = app.stub.calls.length;
+    const late = recover(TOKEN);
+    await app.stub.waitForCalls(before + 1);
+    app.now = new Date('2026-09-10T00:00:01.000Z');
+    app.stub.release();
+    expect((await recover(TOKEN_2)).status).toBe(200);
+    expect((await late).status).toBe(200);
+    expect(reissues(x.id, '2026-09-09')).toBe(1);
+    expect(reissues(x.id, '2026-09-10')).toBe(0);
+    expect(reissues(y.id, '2026-09-10')).toBe(1);
+  });
+
+  it('answers a contract deleted before the reissue block 404, writing nothing', async () => {
+    serial += 1;
+    const created = await app.call('POST', '/admin/owners', {
+      token: MANAGED_ADMIN_KEY,
+      body: { reference: `recover_owner_${serial}`, plan: 'trial', validUntil: null },
+    });
+    const id = String(created.json.owner.id);
+    const token = String(created.json.ownerToken);
+    const binding = String((await app.call('GET', '/passes', { token })).json.binding);
+    app.stub.respond((call) => ok(call, {}));
+    // The counters' block, then the reissue block: the runbook's statements just before it.
+    app.beforeBlocks = [
+      null,
+      () => {
+        app.driver.run('DELETE FROM managed_pass_bindings WHERE owner_id = ?', id);
+        app.driver.run('DELETE FROM managed_owners WHERE id = ?', id);
+      },
+    ];
+    const reply = await app.call('POST', '/passes/recover', {
+      body: {
+        platform: 'ios',
+        signedTransaction: appleProof({
+          otid: OTID,
+          tid: TID,
+          appAccountToken: binding,
+          signedDate: app.now.getTime(),
+        }),
+      },
+      ip: ip(),
+    });
+    expect(reply.status).toBe(404);
+    expect(reply.json.error.code).toBe('pass_not_found');
+    expect(app.stub.calls).toHaveLength(1);
+    expect(app.driver.all('SELECT id FROM managed_passes')).toEqual([]);
+    expect(reissues(id)).toBe(0);
+  });
+
+  it('answers 404 without asking the service for an Android purchase of a deleted contract', async () => {
+    const who = await paidOwner();
+    // The runbook's option A, with no request in flight.
+    app.driver.run(
+      `UPDATE managed_passes SET owner_id = NULL, reference_sealed = NULL, order_key = NULL,
+        next_check = NULL WHERE owner_id = ?`,
+      who.id,
+    );
+    app.driver.run('DELETE FROM managed_pass_marks WHERE owner_id = ?', who.id);
+    app.driver.run('DELETE FROM managed_pass_bindings WHERE owner_id = ?', who.id);
+    app.driver.run('DELETE FROM managed_clubs WHERE owner_id = ?', who.id);
+    app.driver.run('DELETE FROM managed_owners WHERE id = ?', who.id);
+    const calls = app.stub.calls.length;
+    const reply = await recover();
+    expect(reply.status).toBe(404);
+    expect(reply.json.error.code).toBe('pass_not_found');
+    expect(app.stub.calls).toHaveLength(calls);
+  });
+
+  it('never prints the new key, the proof or the purchase', async () => {
+    const who = await paidOwner();
+    await newClub(who, 'recover-club-1');
+    tenants.rekeys = 0;
+    tenants.onRekey = async () => {
+      throw new Error('unavailable');
+    };
+    expect((await recover()).status).toBe(500);
+    tenants.onRekey = null;
+    const reply = await recover();
+    expect(reply.status).toBe(200);
+    const printed = JSON.stringify(consoleSpies.map((spy) => spy.mock.calls));
+    for (const secret of [String(reply.json.ownerToken), TOKEN]) {
+      expect(printed).not.toContain(secret);
+    }
+  });
+});
+
+describe('the managed API built without a ledger, recovery', () => {
+  it('has no recover route', async () => {
+    const { db } = open();
+    const api = createManagedApi({
+      store: new ManagedStore(db.driver),
+      config: { secret: MANAGED_SECRET, adminKey: MANAGED_ADMIN_KEY, corsOrigins: [] },
+      transport: tenantTransport().transport,
+    });
+    const bytes = new TextEncoder().encode(
+      JSON.stringify({ platform: 'android', purchaseToken: TOKEN }),
+    );
+    const response = await api.handle({
+      method: 'POST',
+      url: new URL('http://club.test/api/v1/managed/passes/recover'),
+      header: () => undefined,
+      body: {
+        contentLength: String(bytes.byteLength),
+        contentType: 'application/json',
+        async *chunks() {
+          yield bytes;
+        },
+      },
+      clientIp: '192.0.2.1',
+      origin: 'http://club.test',
+      now: new Date('2026-09-09T09:00:00.000Z'),
+    });
+    expect(response.status).toBe(404);
+    expect(JSON.parse(response.body ?? '{}').error.code).toBe('not_found');
   });
 });
