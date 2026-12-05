@@ -14,6 +14,8 @@ import {
   hourOf,
   LAST_ISO,
   nextCheckAfter,
+  nextDayOf,
+  nextHourOf,
   orderKey,
   parseProof,
   passBinding,
@@ -100,7 +102,22 @@ describe('addUtcMonths', () => {
     expect(previousDayOf(new Date('2027-01-01T00:00:00.000Z'))).toBe('2026-12-31');
   });
 
-  it('names the period before in UTC whatever the host’s time zone', () => {
+  it('names the period after, across midnight, a month end, a leap day and a year end', () => {
+    expect(nextHourOf(new Date('2026-03-01T07:08:09.010Z'))).toBe('2026-03-01T08');
+    expect(nextHourOf(new Date('2026-03-01T23:00:00.000Z'))).toBe('2026-03-02T00');
+    expect(nextHourOf(new Date('2026-02-28T23:59:59.999Z'))).toBe('2026-03-01T00');
+    expect(nextHourOf(new Date('2028-02-28T23:30:00.000Z'))).toBe('2028-02-29T00');
+    expect(nextHourOf(new Date('2028-02-29T23:30:00.000Z'))).toBe('2028-03-01T00');
+    expect(nextHourOf(new Date('2026-12-31T23:59:59.999Z'))).toBe('2027-01-01T00');
+    expect(nextDayOf(new Date('2026-03-01T00:00:00.000Z'))).toBe('2026-03-02');
+    expect(nextDayOf(new Date('2026-04-30T23:59:59.999Z'))).toBe('2026-05-01');
+    expect(nextDayOf(new Date('2026-02-28T12:00:00.000Z'))).toBe('2026-03-01');
+    expect(nextDayOf(new Date('2028-02-28T12:00:00.000Z'))).toBe('2028-02-29');
+    expect(nextDayOf(new Date('2028-02-29T00:00:00.000Z'))).toBe('2028-03-01');
+    expect(nextDayOf(new Date('2026-12-31T23:59:59.999Z'))).toBe('2027-01-01');
+  });
+
+  it('names the periods before and after in UTC whatever the host’s time zone', () => {
     const zone = process.env.TZ;
     process.env.TZ = 'Pacific/Kiritimati';
     try {
@@ -109,6 +126,19 @@ describe('addUtcMonths', () => {
       expect(late.getDate()).toBe(1);
       expect(previousDayOf(late)).toBe('2026-12-30');
       expect(previousHourOf(late)).toBe('2026-12-31T22');
+      expect(nextDayOf(late)).toBe('2027-01-01');
+      expect(nextHourOf(late)).toBe('2027-01-01T00');
+      // 00:30 UTC on 1 January is still 31 December west of UTC.
+      process.env.TZ = 'Pacific/Pago_Pago';
+      const early = new Date('2027-01-01T00:30:00.000Z');
+      expect(early.getDate()).toBe(31);
+      expect(nextDayOf(early)).toBe('2027-01-02');
+      expect(nextHourOf(early)).toBe('2027-01-01T01');
+      // A local day of 25 hours: adding a local day would land on 2 November in UTC.
+      process.env.TZ = 'America/New_York';
+      const fallBack = new Date('2026-10-31T23:30:00.000Z');
+      expect(fallBack.getDate()).toBe(31);
+      expect(nextDayOf(fallBack)).toBe('2026-11-01');
     } finally {
       if (zone === undefined) delete process.env.TZ;
       else process.env.TZ = zone;

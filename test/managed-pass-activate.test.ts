@@ -1078,6 +1078,21 @@ describe('POST /passes/activate limits', () => {
     },
   );
 
+  // The arrival clock is pinned per request on both runtimes, so no upload has to be held: a
+  // request that names an hour two before the newest count is the one a long upload produces.
+  it('refuses a request from two hours before the newest count without asking the service', async () => {
+    await start();
+    const x = await owner();
+    const y = await owner();
+    pending();
+    at('2026-09-09T12:00:01.000Z');
+    expect((await activate(y, android(TOKEN_2))).status).toBe(202);
+    const calls = stub.calls.length;
+    at('2026-09-09T10:59:59.000Z');
+    expectError(await activate(x, android(TOKEN)), 429, 'rate_limited');
+    expect(stub.calls).toHaveLength(calls);
+  });
+
   it('hands back no unit for a purchase the service calls invalid', async () => {
     // At 10 %: activate cap 45, of which contracts without a paid pass may use 30.
     await start({ capPercent: 10 });

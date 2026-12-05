@@ -395,6 +395,15 @@ by an eviction or a restart. Its client address is `CF-Connecting-IP` on Workers
 Node it is the first `X-Forwarded-For` hop unless `CLUB_TRUST_PROXY=0`, so without a
 proxy that replaces that header a caller chooses its own key.
 
+An attempt is counted in the UTC clock hour and day it arrived in. One that arrives
+in an hour two or more before the latest hour any contract was counted in is answered
+429 `rate_limited` and counts nothing, because the rows of its own hour may already
+be gone; the day counts follow the same rule with days. With a correct clock only a
+request held open for more than an hour meets this. On the Node server, a host clock
+that ran ahead and was set back answers every contract's attempts that would reach
+remote-signaling this way until its clock hour is within one of the latest hour
+counted in.
+
 ### The refund rule
 
 In this version a refund is found only when that purchase is sent again to

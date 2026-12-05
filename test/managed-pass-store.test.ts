@@ -24,7 +24,12 @@ import {
   type PassPlatform,
   type PassSettings,
 } from '../src/managed/pass.js';
-import { PassLedger, type Atomic, type CounterKey } from '../src/managed/passLedger.js';
+import {
+  PassLedger,
+  type Atomic,
+  type CounterKey,
+  type CounterTake,
+} from '../src/managed/passLedger.js';
 import {
   applyBody,
   lightPathBody,
@@ -1124,6 +1129,172 @@ describe('the activate counters block', () => {
       expect(periodsOf(reg, bucket)).toEqual(kept);
     },
   );
+
+  // A bucket that already holds a period two or more after a request's own may have deleted the
+  // rows of that request's period; the request is refused rather than counted in a fresh row.
+  // Each case moves one bucket on and leaves the others where they were.
+  it.each([
+    {
+      name: 'the contract hour',
+      code: 'rate_limited',
+      ahead: (id: string): CounterKey => ({ ...hour(id), period: '2026-03-01T12' }),
+    },
+    {
+      name: 'the contract day',
+      code: 'rate_limited',
+      ahead: (id: string): CounterKey => ({ ...day(id), period: '2026-03-03' }),
+    },
+    {
+      // Counted by another kind of call: the bucket is shared, and so is its cleanup.
+      name: 'the club day cap',
+      code: 'pass_verification_unavailable',
+      ahead: (): CounterKey => ({ ...club('preconsume'), period: '2026-03-03' }),
+    },
+    {
+      name: 'the unpaid share',
+      code: 'pass_verification_unavailable',
+      ahead: (): CounterKey => ({ ...unpaid('preconsume'), period: '2026-03-03' }),
+    },
+  ] as const)(
+    'refuses at $name a count from two periods before its bucket’s newest, writing nothing',
+    ({ code, ahead }) => {
+      const reg = registry();
+      const owner = addOwner(reg);
+      const other = addOwner(reg);
+      fill(reg, ahead(other.id), 1);
+      const before = counters(reg.driver);
+      const limiter = counting();
+      expect(take(reg, owner.id, limiter)).toEqual({ kind: 'limited', code });
+      expect(limiter.allow).not.toHaveBeenCalled();
+      expect(counters(reg.driver)).toEqual(before);
+    },
+  );
+
+  it('does not refuse a paid contract because the unpaid share has moved on', () => {
+    const reg = registry();
+    const owner = addOwner(reg);
+    apply(reg, owner, android(TOKEN, bindingOf(owner)), '2026-02-01T00:00:00Z');
+    fill(reg, { ...unpaid('activate'), period: '2026-03-03' }, 1);
+    const limiter = counting();
+    expect(take(reg, owner.id, limiter)).toEqual({ kind: 'taken' });
+    expect(limiter.allow).not.toHaveBeenCalled();
+    expect(reg.ledger.count(hour(owner.id))).toBe(1);
+  });
+
+  it.each([
+    ['the contract hour', (id: string): CounterKey => hour(id), '2026-03-01T11'],
+    ['the contract day', (id: string): CounterKey => day(id), '2026-03-02'],
+    ['the club day cap', (): CounterKey => club(), '2026-03-02'],
+    ['the unpaid share', (): CounterKey => unpaid(), '2026-03-02'],
+  ] as const)('counts at %s when its bucket holds only the next period', (_name, own, next) => {
+    const reg = registry();
+    const owner = addOwner(reg);
+    fill(reg, own(owner.id), 2);
+    fill(reg, { ...own(owner.id), period: next }, 1);
+    expect(take(reg, owner.id, counting())).toEqual({ kind: 'taken' });
+    expect(reg.ledger.count(own(owner.id))).toBe(3);
+    expect(reg.ledger.count({ ...own(owner.id), period: next })).toBe(1);
+  });
+
+  it('refuses the rest of a used-up hour once another contract has counted two hours on', () => {
+    const reg = registry();
+    const x = addOwner(reg);
+    const y = addOwner(reg);
+    for (let minute = 50; minute < 56; minute += 1) {
+      expect(takeAt(reg, x.id, 'activate', `2026-03-01T10:${minute}:00Z`)).toEqual({
+        kind: 'taken',
+      });
+    }
+    expect(takeAt(reg, y.id, 'activate', '2026-03-01T12:00:01Z')).toEqual({ kind: 'taken' });
+    // The 10 o'clock row is gone; without the check, the seventh attempt would start it again.
+    expect(periodsOf(reg, 'activate-owner')).toEqual(['2026-03-01T12']);
+    const before = counters(reg.driver);
+    expect(takeAt(reg, x.id, 'activate', '2026-03-01T10:59:59Z')).toEqual({
+      kind: 'limited',
+      code: 'rate_limited',
+    });
+    expect(counters(reg.driver)).toEqual(before);
+  });
+
+  // The ledger's own guard for a caller that forgets to ask `overtaken`: later call kinds count
+  // in these buckets too, and a silent take would rebuild an exhausted counter.
+  it('throws, writing nothing, when a caller takes a key its bucket has overtaken', () => {
+    const reg = registry();
+    const owner = addOwner(reg);
+    const fresh: CounterTake = {
+      ...day(owner.id),
+      previous: '2026-02-28',
+      next: '2026-03-02',
+    };
+    const stale: CounterTake = { ...club(), previous: '2026-02-28', next: '2026-03-02' };
+    fill(reg, { ...club('preconsume'), period: '2026-03-03' }, 1);
+    const before = counters(reg.driver);
+    expect(() => reg.ledger.takeCounters([fresh, stale])).toThrow(/overtaken/);
+    expect(counters(reg.driver)).toEqual(before);
+    reg.ledger.takeCounters([fresh]);
+    expect(reg.ledger.count(fresh)).toBe(1);
+  });
+
+  // docs/managed.md states this for a host clock set back: the comparison is of clock hours, not
+  // of elapsed time, and it holds for every contract, not only the one that counted ahead.
+  it('compares clock hours: a contract 61 minutes behind another is refused, one hour behind is not', () => {
+    const reg = registry();
+    const [x, y, z] = [addOwner(reg), addOwner(reg), addOwner(reg)];
+    expect(takeAt(reg, x.id, 'activate', '2026-03-01T12:00:00Z')).toEqual({ kind: 'taken' });
+    expect(takeAt(reg, y.id, 'activate', '2026-03-01T10:59:00Z')).toEqual({
+      kind: 'limited',
+      code: 'rate_limited',
+    });
+    expect(takeAt(reg, x.id, 'activate', '2026-03-01T12:59:00Z')).toEqual({ kind: 'taken' });
+    expect(takeAt(reg, z.id, 'activate', '2026-03-01T11:00:00Z')).toEqual({ kind: 'taken' });
+  });
+
+  it.each([
+    {
+      name: 'an hour across a year end',
+      key: (id: string): CounterKey => hour(id),
+      now: '2026-12-31T23:59:59Z',
+      next: '2027-01-01T00',
+      later: '2027-01-01T01',
+    },
+    {
+      name: 'an hour across a month end',
+      key: (id: string): CounterKey => hour(id),
+      now: '2026-02-28T23:30:00Z',
+      next: '2026-03-01T00',
+      later: '2026-03-01T01',
+    },
+    {
+      name: 'a day across a month end',
+      key: (id: string): CounterKey => day(id),
+      now: '2026-04-30T23:59:59Z',
+      next: '2026-05-01',
+      later: '2026-05-02',
+    },
+    {
+      name: 'a day across a leap day',
+      key: (id: string): CounterKey => day(id),
+      now: '2028-02-28T12:00:00Z',
+      next: '2028-02-29',
+      later: '2028-03-01',
+    },
+    {
+      name: 'a day across a year end',
+      key: (): CounterKey => club(),
+      now: '2026-12-31T23:59:59Z',
+      next: '2027-01-01',
+      later: '2027-01-02',
+    },
+  ] as const)('names the next period of $name', ({ key, now, next, later }) => {
+    const counted = registry();
+    const owner = addOwner(counted);
+    fill(counted, { ...key(owner.id), period: next }, 1);
+    expect(takeAt(counted, owner.id, 'activate', now)).toEqual({ kind: 'taken' });
+    const refused = registry();
+    const other = addOwner(refused);
+    fill(refused, { ...key(other.id), period: later }, 1);
+    expect(takeAt(refused, other.id, 'activate', now)).toMatchObject({ kind: 'limited' });
+  });
 });
 
 describe('whole-contract deletion (detached rows)', () => {
@@ -1823,6 +1994,46 @@ describe('the activate route on a registry file', () => {
     expect(reply.json.error.code).toBe('pass_verification_unavailable');
     expect(app.stub.calls).toHaveLength(calls);
     expect(counters(app.driver)).toEqual(before);
+  });
+
+  it('refuses a request held from an hour two hours behind the newest count, with attempts left', async () => {
+    const x = await routeOwner();
+    const y = await routeOwner();
+    answer({ state: 'pending' });
+    app.now = new Date('2026-09-09T10:50:00.000Z');
+    expect((await send(x, androidProof(TOKEN))).status).toBe(202);
+    const late = await heldSend(x, '2026-09-09T10:59:59.000Z');
+    app.now = new Date('2026-09-09T12:00:01.000Z');
+    expect((await send(y, androidProof(TOKEN_2))).status).toBe(202);
+    const calls = app.stub.calls.length;
+    const before = counters(app.driver);
+    late.upload.release();
+    const reply = await late.reply;
+    expect(reply.status).toBe(429);
+    expect(reply.json.error.code).toBe('rate_limited');
+    expect(app.stub.calls).toHaveLength(calls);
+    expect(counters(app.driver)).toEqual(before);
+  });
+
+  it('counts a request held across one hour in the hour it arrived', async () => {
+    const x = await routeOwner();
+    const y = await routeOwner();
+    answer({ state: 'pending' });
+    app.now = new Date('2026-09-09T10:50:00.000Z');
+    expect((await send(x, androidProof(TOKEN))).status).toBe(202);
+    const late = await heldSend(x, '2026-09-09T10:59:59.000Z');
+    app.now = new Date('2026-09-09T11:00:01.000Z');
+    expect((await send(y, androidProof(TOKEN_2))).status).toBe(202);
+    const calls = app.stub.calls.length;
+    late.upload.release();
+    expect((await late.reply).status).toBe(202);
+    expect(app.stub.calls).toHaveLength(calls + 1);
+    const hourOfX = counters(app.driver).filter(
+      (row) => row.bucket === 'activate-owner' && row.subject === x.id,
+    );
+    expect(hourOfX).toEqual([
+      { bucket: 'activate-owner', subject: x.id, period: '2026-09-09T10', count: 2 },
+    ]);
   });
 
   it('never prints a proof, token, transaction id or order id', async () => {

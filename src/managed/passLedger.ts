@@ -111,9 +111,13 @@ export interface CounterKey {
   period: string;
 }
 
-/** A cell to count in, with the period just before its own: the oldest one a count keeps. */
+/**
+ * A cell to count in, with the period just before its own (the oldest one a count keeps) and
+ * the one just after it (the newest its bucket may hold while its own rows are still there).
+ */
 export interface CounterTake extends CounterKey {
   previous: string;
+  next: string;
 }
 
 export interface PassStats {
@@ -360,12 +364,35 @@ export class PassLedger {
   }
 
   /**
+   * True when the bucket already holds a period after `next`. A period's rows are deleted only
+   * by a count two or more periods later, and that count leaves its own row, so this holds
+   * whenever the rows of `period` may be gone: a count there would rebuild an exhausted counter.
+   */
+  overtaken(key: CounterTake): boolean {
+    return (
+      this.db.get(
+        'SELECT 1 FROM managed_pass_counters WHERE bucket = ? AND period > ? LIMIT 1',
+        key.bucket,
+        key.next,
+      ) !== undefined
+    );
+  }
+
+  /**
    * One unit in each cell. Counters only go up — nothing hands a unit back — and every period
-   * is a sortable window, so periods before `previous` can go. Each count keeps its current and
-   * its previous period: a request that arrived before the boundary and is still reading its
-   * body is charged to the period of its arrival, and must find that period's count intact.
+   * is a sortable window, so periods before `previous` can go. Together with `overtaken` this is
+   * one invariant: a count keeps its current and its previous period, and a count from before
+   * the previous period of its bucket's newest row is refused, so a period's count is never
+   * rebuilt after its rows were deleted. A request that arrived just before a boundary and is
+   * still reading its body is charged to the period of its arrival and finds it intact.
+   *
+   * The caller asks `overtaken` for each key first and answers its own limit. Taking an
+   * overtaken key is a bug in the caller: this throws before it writes anything.
    */
   takeCounters(list: readonly CounterTake[]): void {
+    for (const key of list) {
+      if (this.overtaken(key)) throw new Error(`pass counter ${key.bucket} taken while overtaken`);
+    }
     for (const key of list) {
       this.db.run(
         `INSERT INTO managed_pass_counters (bucket, subject, period, count) VALUES (?, ?, ?, 1)

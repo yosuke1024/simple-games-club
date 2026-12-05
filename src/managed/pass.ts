@@ -257,6 +257,14 @@ export function previousDayOf(now: Date): string {
 }
 /** The UTC clock hour before `hourOf(now)`. */
 export const previousHourOf = (now: Date): string => hourOf(new Date(now.getTime() - 3_600_000));
+/** The UTC day after `dayOf(now)`. */
+export function nextDayOf(now: Date): string {
+  const date = new Date(now.getTime());
+  date.setUTCDate(date.getUTCDate() + 1);
+  return dayOf(date);
+}
+/** The UTC clock hour after `hourOf(now)`. */
+export const nextHourOf = (now: Date): string => hourOf(new Date(now.getTime() + 3_600_000));
 
 const later = (iso: string, ms: number): string => new Date(Date.parse(iso) + ms).toISOString();
 

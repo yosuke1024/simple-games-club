@@ -23,6 +23,8 @@ import {
   PASS_BODY_BYTES,
   parseProof,
   passBinding,
+  nextDayOf,
+  nextHourOf,
   previousDayOf,
   previousHourOf,
   refundPlan,
@@ -218,23 +220,28 @@ export function takeActivateCounters(
   now: Date,
 ): CounterResult {
   const { ledger, limits } = deps;
-  const day = { period: dayOf(now), previous: previousDayOf(now) };
+  const day = { period: dayOf(now), previous: previousDayOf(now), next: nextDayOf(now) };
   const unpaid = !ledger.hasPaidPass(ownerId);
   const hourKey: CounterTake = {
     bucket: 'activate-owner',
     subject: ownerId,
     period: hourOf(now),
     previous: previousHourOf(now),
+    next: nextHourOf(now),
   };
   const dayKey: CounterTake = { bucket: 'activate-owner-day', subject: ownerId, ...day };
   const clubKey: CounterTake = { bucket: 'day', subject: kind, ...day };
   const unpaidKey: CounterTake = { bucket: 'day-unpaid', subject: kind, ...day };
-  if (ledger.count(hourKey) >= ACTIVATE_PER_HOUR) return { kind: 'limited', code: 'rate_limited' };
-  if (ledger.count(dayKey) >= ACTIVATE_PER_DAY) return { kind: 'limited', code: 'rate_limited' };
-  if (ledger.count(clubKey) >= limits.caps[kind]) {
+  // A key whose bucket has moved two periods on may have lost its own period's rows; each key
+  // asks its own bucket, since the buckets are counted by different sets of calls.
+  const full = (key: CounterTake, limit: number): boolean =>
+    ledger.overtaken(key) || ledger.count(key) >= limit;
+  if (full(hourKey, ACTIVATE_PER_HOUR)) return { kind: 'limited', code: 'rate_limited' };
+  if (full(dayKey, ACTIVATE_PER_DAY)) return { kind: 'limited', code: 'rate_limited' };
+  if (full(clubKey, limits.caps[kind])) {
     return { kind: 'limited', code: 'pass_verification_unavailable' };
   }
-  if (unpaid && ledger.count(unpaidKey) >= limits.unpaid[kind]) {
+  if (unpaid && full(unpaidKey, limits.unpaid[kind])) {
     return { kind: 'limited', code: 'pass_verification_unavailable' };
   }
   if (unpaid && !deps.unpaidAddressLimiter.allow(addressKey(clientIp), now.getTime())) {
