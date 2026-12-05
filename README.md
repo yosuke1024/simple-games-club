@@ -33,8 +33,8 @@ simple-games `docs/architecture/managed-clubs.md`. See [the managed runbook](doc
 for configuration, Trial bootstrap, operator-issued Basic upgrades, the conditional
 50-member owner ad-removal benefit, access-key recovery and release
 gates. Pricing is not part of this repository. A 12-month pass ledger verified
-through remote-signaling is being added (docs/managed.md); it is not enabled in
-`wrangler.toml` and no purchase screen has shipped. This does not deploy or alter
+through remote-signaling is being added (docs/managed.md); it is enabled on a
+deployment only when its two secrets are set, and no purchase screen has shipped. This does not deploy or alter
 the existing public service.
 
 ## Deploy

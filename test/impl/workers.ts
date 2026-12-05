@@ -103,6 +103,7 @@ export async function startWorkersServer(overrides: Partial<ServerOptions>): Pro
       () => url,
       () => ({ 'X-Club-Test-Now': clock.now.toISOString() }),
     ),
+    settle: () => Promise.resolve(),
     async reopen(next = {}) {
       options = { ...options, ...next };
       await mf.setOptions(miniflareOptions());

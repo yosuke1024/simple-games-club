@@ -7,7 +7,7 @@
 import { hashToken, MEMBER_TOKEN_BYTES, randomToken } from '../auth/tokens.js';
 import type { ApiRequest, ApiResponse } from '../http/api.js';
 import type { JsonObject } from '../http/body.js';
-import { ApiError, invalidRequest, notFound, rateLimited } from '../http/errors.js';
+import { ApiError, forbidden, invalidRequest, notFound, rateLimited } from '../http/errors.js';
 import type { ManagedConfig } from './api.js';
 import { active } from './floor.js';
 import {
@@ -24,10 +24,15 @@ import {
   PASS_BODY_BYTES,
   parseProof,
   passBinding,
+  nextCheckAfter,
   nextDayOf,
   nextHourOf,
   previousDayOf,
   previousHourOf,
+  RECHECK_GIVE_UP,
+  RECHECK_LEASE_MS,
+  RECHECK_RETRY_MS,
+  RECHECKS_PER_REQUEST,
   RECOVER_CALLS_PER_DAY,
   RECOVER_REISSUES_PER_DAY,
   refundPlan,
@@ -405,6 +410,8 @@ export interface PassContext {
   adminAuth(): void;
   /** Marks the body as read (so it is not drained again) and reads it as one JSON object. */
   readBody(limit: number): Promise<JsonObject>;
+  /** Runs work after the answer (re-checks); null where the host gave none. */
+  defer: Defer | null;
 }
 
 const passesDisabled = (): ApiError =>
@@ -428,7 +435,7 @@ const attemptsLimited = (): ApiError =>
  * Passes are on only with valid settings and a way to reach the verification service. Both owner
  * routes ask this one question, so `GET /passes` never offers a purchase `activate` would refuse.
  */
-function passesOn(ctx: PassContext): {
+function passesOn(ctx: Pick<PassContext, 'settings' | 'verifier'>): {
   settings: EnabledPassSettings;
   verifier: PassFetch;
 } | null {
@@ -456,6 +463,7 @@ const passItem = (row: PassRow) => ({
 export function getPasses(ctx: PassContext): ApiResponse {
   const { ledger, request } = ctx;
   const owner = ctx.ownerAuth();
+  scheduleRechecks(ctx, owner.id, request.now);
   const passes = (): ReturnType<typeof passItem>[] => ledger.passesOf(owner.id).map(passItem);
   const on = passesOn(ctx);
   if (on === null) {
@@ -638,6 +646,7 @@ function verify(
 export async function activatePass(ctx: PassContext): Promise<ApiResponse> {
   const { ledger, request } = ctx;
   const owner = ctx.ownerAuth();
+  scheduleRechecks(ctx, owner.id, request.now);
   const on = passesOn(ctx);
   if (on === null) throw passesDisabled();
   const { settings, verifier } = on;
@@ -868,6 +877,290 @@ function keyReplaced(ctx: PassContext, ownerId: string, tokenHash: string): bool
 }
 
 // ---------------------------------------------------------------------------------------------
+// Refund re-checks (managed-clubs.md §9「返金」)
+// ---------------------------------------------------------------------------------------------
+
+/**
+ * Runs a task after the answer has left: `waitUntil` on Workers, a tracked promise on Node. The
+ * task never rejects; nothing waits for it on the request's path.
+ */
+export type Defer = (task: () => Promise<void>) => void;
+
+/** What the scheduling step reads: the parts of a pass context, and the host's `defer`. */
+export type RecheckDeps = Pick<PassContext, 'store' | 'ledger' | 'settings' | 'verifier' | 'defer'>;
+
+/** What a started re-check needs: the service's parts while passes are on. */
+export interface RecheckTaskDeps extends PassBlockDeps {
+  settings: EnabledPassSettings;
+  verifier: PassFetch;
+}
+
+/** What a re-check does to its row once the service has answered (or could not be asked). */
+export type RecheckEffect =
+  | { kind: 'verified'; acknowledged: boolean }
+  | { kind: 'refunded'; answer: PassAnswer; orderKey: string | null }
+  /** Counts toward the give-up: the store or the service may answer next time. */
+  | { kind: 'failed' }
+  /** A configuration answer: not the purchase's fault, so it does not count, and waits a day. */
+  | { kind: 'later' }
+  /** The store says the purchase is not one, or not there: the operator looks, nothing more runs. */
+  | { kind: 'mark'; mark: 'store_invalid' | 'store_not_found' };
+
+export type RecheckResult = { kind: RecheckEffect['kind'] } | { kind: 'changed' };
+
+const isoAfter = (now: Date, ms: number): string => new Date(now.getTime() + ms).toISOString();
+
+/**
+ * The scheduling step, run synchronously by each trigger once the owner (or the club's holder) is
+ * known. It never throws and adds no await: a re-check must not fail or delay the request that
+ * started it. Nothing is due on almost every request, so the due rows are read outside any block
+ * and a block is opened only when one is; the block reads each row again, takes the day's
+ * `recheck` unit and leases the row for an hour, so a second request meanwhile asks nothing. Each
+ * leased row's task then runs after the answer. Ended sales do not stop re-checks, and test rows
+ * are re-checked whether or not new test purchases are accepted.
+ */
+export function scheduleRechecks(deps: RecheckDeps, ownerId: string, now: Date): void {
+  const on = passesOn(deps);
+  const defer = deps.defer;
+  if (on === null || defer === null) return;
+  try {
+    const due = deps.ledger.duePasses(ownerId, now.toISOString(), RECHECKS_PER_REQUEST);
+    if (due.length === 0) return;
+    const leased = deps.ledger.atomic(() =>
+      leaseRechecks(
+        deps,
+        ownerId,
+        due.map((row) => row.id),
+        on.settings.limits.caps.recheck,
+        now,
+      ),
+    );
+    const task: RecheckTaskDeps = { store: deps.store, ledger: deps.ledger, ...on };
+    for (const row of leased) {
+      defer(() => runRecheck(task, row, now).then(() => undefined, onRecheckError(task, row, now)));
+    }
+  } catch {
+    // A rolled-back lease leaves the row due, and the next request tries again.
+    console.error('pass recheck scheduling failed');
+  }
+}
+
+/**
+ * The lease block. Each row is read again under the same conditions, since another request may
+ * have leased or revoked it since the plain read. The day's `recheck` unit is counted from the
+ * request's own instant; when the cap is reached, or its bucket has moved two days on, the loop
+ * stops and the rows left stay as they were. Returns the leased rows, `nextCheck` being the lease.
+ */
+export function leaseRechecks(
+  deps: Pick<PassBlockDeps, 'ledger'>,
+  ownerId: string,
+  ids: readonly string[],
+  cap: number,
+  now: Date,
+): PassRow[] {
+  const { ledger } = deps;
+  const at = now.toISOString();
+  const key = dayTake('day', 'recheck', now);
+  const lease = isoAfter(now, RECHECK_LEASE_MS);
+  const leased: PassRow[] = [];
+  for (const id of ids) {
+    const row = ledger.pass(id);
+    if (
+      row === null ||
+      row.state !== 'applied' ||
+      row.ownerId !== ownerId ||
+      row.nextCheck === null ||
+      row.nextCheck > at
+    ) {
+      continue;
+    }
+    if (usedUp(ledger, key, cap)) break;
+    ledger.takeCounters([key]);
+    ledger.setNextCheck(id, lease);
+    leased.push({ ...row, nextCheck: lease });
+  }
+  return leased;
+}
+
+/** Asks the service about one leased row and maps the answer (managed-clubs.md §9「返金」). */
+async function recheckEffect(deps: RecheckTaskDeps, row: PassRow): Promise<RecheckEffect> {
+  const { settings } = deps;
+  let reference: string;
+  try {
+    if (row.referenceSealed === null) throw new Error('no sealed reference');
+    reference = await openReference(row.referenceSealed, row.id, settings.sealingSecret);
+  } catch {
+    // Only a changed sealing secret or a damaged row gets here; asking again will not help,
+    // so these count toward the give-up mark and the operator hears of it.
+    console.error('pass reference could not be opened');
+    return { kind: 'failed' };
+  }
+  const outcome = await callVerifier(
+    deps.verifier,
+    { target: settings.target, secret: settings.secret },
+    {
+      v: 1,
+      kind: 'recheck',
+      lookup: { platform: row.platform, environment: row.environment, reference },
+    },
+    {
+      platform: row.platform,
+      productId: settings.products[row.platform],
+      reference,
+      id: row.id,
+      environment: row.environment,
+    },
+  );
+  if (outcome.kind === 'answer') {
+    const v = outcome.v;
+    if (v.state === 'purchased') return { kind: 'verified', acknowledged: v.acknowledged };
+    if (v.state === 'refunded') {
+      const order = v.orderId === null ? null : orderKey(settings.sealingSecret, v.orderId);
+      return { kind: 'refunded', answer: v, orderKey: order };
+    }
+    return { kind: 'failed' };
+  }
+  if (outcome.kind === 'transport') return { kind: 'failed' };
+  if (outcome.kind === 'product') {
+    console.error('pass verifier answered another product');
+    return { kind: 'later' };
+  }
+  switch (outcome.code) {
+    case 'purchase-invalid':
+      return { kind: 'mark', mark: 'store_invalid' };
+    case 'purchase-not-found':
+      return { kind: 'mark', mark: 'store_not_found' };
+    case 'purchase-unavailable':
+      return { kind: 'failed' };
+    default:
+      // The budget, or a configuration refusal: one of the service's fixed codes, never text
+      // from its answer.
+      console.error(`pass verification refused: ${outcome.code}`);
+      return { kind: 'later' };
+  }
+}
+
+/**
+ * One failure more: a retry the next day, or, at the give-up count, no further re-check and the
+ * operator's mark. Inside a block whose caller has read `row` in it.
+ */
+function failOnce(ledger: PassLedger, row: PassRow, now: Date): void {
+  const failures = row.checkFailures + 1;
+  if (failures >= RECHECK_GIVE_UP) {
+    ledger.recordRecheckFailures(row.id, failures, null);
+    ledger.markPass('recheck_gave_up', row.id, now.toISOString());
+  } else {
+    ledger.recordRecheckFailures(row.id, failures, isoAfter(now, RECHECK_RETRY_MS));
+  }
+}
+
+/**
+ * The result block. The row is read again: a refund found by `activate` or `recover`, or a
+ * deleted contract, while this task waited on the service means there is nothing left to
+ * write. Returns what it did; throws nothing by design.
+ */
+export function recheckBody(
+  deps: PassBlockDeps,
+  row: PassRow,
+  effect: RecheckEffect,
+  now: Date,
+): RecheckResult {
+  const { ledger } = deps;
+  const current = ledger.pass(row.id);
+  if (
+    current === null ||
+    current.state !== 'applied' ||
+    current.ownerId === null ||
+    current.ownerId !== row.ownerId
+  ) {
+    return { kind: 'changed' };
+  }
+  const at = now.toISOString();
+  switch (effect.kind) {
+    case 'verified':
+      ledger.recordRecheck(
+        current.id,
+        effect.acknowledged,
+        at,
+        // An applied row always has its applied_at (the table's CHECK).
+        current.appliedAt === null ? null : nextCheckAfter(current.appliedAt, at),
+      );
+      break;
+    case 'refunded':
+      revokeBody(deps, effect.answer, effect.orderKey, now);
+      break;
+    case 'failed':
+      failOnce(ledger, current, now);
+      break;
+    case 'later':
+      ledger.setNextCheck(current.id, isoAfter(now, RECHECK_RETRY_MS));
+      break;
+    case 'mark':
+      ledger.markPass(effect.mark, current.id, at);
+      ledger.setNextCheck(current.id, null);
+      break;
+  }
+  return { kind: effect.kind };
+}
+
+/**
+ * One re-check of a leased row. `now` is the triggering request's instant: every time it writes
+ * comes from there, never from a clock of its own.
+ */
+export async function runRecheck(
+  deps: RecheckTaskDeps,
+  row: PassRow,
+  now: Date,
+): Promise<RecheckResult> {
+  const effect = await recheckEffect(deps, row);
+  return deps.ledger.atomic(() => recheckBody(deps, row, effect, now));
+}
+
+/**
+ * A failure of the task's own (a database error in its block, say), recorded best-effort in a
+ * block of its own, and only while the row is still this task's: applied, the same contract, and
+ * still holding the lease this task set. A task that fails the same way every time so reaches
+ * the give-up mark instead of returning behind its lease every hour.
+ */
+export function recordRecheckFailure(
+  deps: Pick<PassBlockDeps, 'ledger'>,
+  leased: PassRow,
+  now: Date,
+): boolean {
+  const current = deps.ledger.pass(leased.id);
+  if (
+    current === null ||
+    current.state !== 'applied' ||
+    current.ownerId === null ||
+    current.ownerId !== leased.ownerId ||
+    current.nextCheck !== leased.nextCheck
+  ) {
+    return false;
+  }
+  failOnce(deps.ledger, current, now);
+  return true;
+}
+
+/**
+ * The task's `catch`. It cannot throw: a rejected deferred promise would end the Node process.
+ * One fixed line, then the failure block; if that fails too, the lease stands and the row is
+ * picked again an hour later.
+ */
+export const onRecheckError =
+  (deps: Pick<PassBlockDeps, 'ledger'>, leased: PassRow, now: Date) => (): void => {
+    try {
+      console.error('pass recheck failed');
+    } catch {
+      // A console that throws must not keep the failure from being counted.
+    }
+    try {
+      deps.ledger.atomic(() => recordRecheckFailure(deps, leased, now));
+    } catch {
+      // Swallowed on purpose: see above.
+    }
+  };
+
+// ---------------------------------------------------------------------------------------------
 // The operator's side
 // ---------------------------------------------------------------------------------------------
 
@@ -935,6 +1228,29 @@ export function adminPass(ctx: PassContext, id: string): ApiResponse {
   const row = ctx.ledger.pass(id);
   if (row === null) throw notFound('no such pass');
   return ctx.json(200, { pass: passRecord(row), marks: ctx.ledger.marksOfPass(row.id) });
+}
+
+/**
+ * `POST /admin/passes/:id/revoke`: the refund rule applied by the operator to a test purchase
+ * (app review's, a license tester's), which would otherwise stay applied until a re-check finds
+ * the store's refund. A production purchase is revoked only by the store's own refund. The body
+ * is not read. Sent again, it answers the same and changes nothing.
+ */
+export function adminPassRevoke(ctx: PassContext, id: string): ApiResponse {
+  ctx.adminAuth();
+  const { ledger, request } = ctx;
+  const result = ctx.atomic(() => {
+    const row = ledger.pass(id);
+    if (row === null) return 'not-found' as const;
+    if (row.environment !== 'test') return 'production' as const;
+    revokeBody(ctx, id, null, request.now);
+    return 'revoked' as const;
+  });
+  if (result === 'not-found') throw notFound('no such pass');
+  if (result === 'production') throw forbidden('only a test purchase can be revoked here');
+  const row = ledger.pass(id);
+  if (row === null) throw notFound('no such pass');
+  return ctx.json(200, { pass: passRecord(row) });
 }
 
 /** `GET /admin/passes?filter=test|marked&after=<id>`: one page by id. */

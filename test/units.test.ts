@@ -252,3 +252,74 @@ describe('wrangler.toml (the Cloudflare deployment)', () => {
     expect(toml).not.toMatch(/^\s*CLUB_MANAGED_ADMIN_KEY\s*=/m);
   });
 });
+
+/** A toml file with its comments stripped: a file may *mention* a name it must not set. */
+const tomlOf = (name: string): string =>
+  readFileSync(new URL(`../${name}`, import.meta.url), 'utf8')
+    .split('\n')
+    .map((line) => line.replace(/#.*$/, ''))
+    .join('\n');
+
+describe('the pass settings of both Cloudflare deployments', () => {
+  const files = ['wrangler.toml', 'wrangler.staging.toml'];
+
+  it('bind remote-signaling as PASS_VERIFIER in both', () => {
+    for (const file of files) {
+      expect(tomlOf(file)).toMatch(
+        /\[\[services\]\]\s*\nbinding\s*=\s*"PASS_VERIFIER"\s*\nservice\s*=\s*"simple-games-remote-beta"/,
+      );
+    }
+  });
+
+  it('never write a pass secret, in either', () => {
+    for (const file of files) {
+      expect(tomlOf(file)).not.toMatch(/^\s*CLUB_PASS_VERIFICATION_SECRET\s*=/m);
+      expect(tomlOf(file)).not.toMatch(/^\s*CLUB_PASS_SEALING_SECRET\s*=/m);
+    }
+  });
+
+  it('name both store products and accept test purchases in both', () => {
+    for (const file of files) {
+      const toml = tomlOf(file);
+      expect(toml).toMatch(/^\s*CLUB_PASS_PRODUCT_IOS\s*=\s*"club_pass_12m"\s*$/m);
+      expect(toml).toMatch(/^\s*CLUB_PASS_PRODUCT_ANDROID\s*=\s*"club_pass_12m"\s*$/m);
+      expect(toml).toMatch(/^\s*CLUB_PASS_TEST_PURCHASES\s*=\s*"accept"\s*$/m);
+    }
+  });
+
+  it('scale the day caps to 10 % on staging only, which shares remote-signaling', () => {
+    expect(tomlOf('wrangler.staging.toml')).toMatch(/^\s*CLUB_PASS_CAP_PERCENT\s*=\s*"10"\s*$/m);
+    expect(tomlOf('wrangler.toml')).not.toMatch(/CLUB_PASS_CAP_PERCENT/);
+  });
+
+  it('schedule nothing in either: a re-check runs only after a request', () => {
+    for (const file of files) expect(tomlOf(file)).not.toMatch(/^\s*\[triggers\]/m);
+  });
+});
+
+describe('wrangler.staging.toml (the staging deployment)', () => {
+  const toml = tomlOf('wrangler.staging.toml');
+
+  it('never ships the test-only bindings the Workers harness sets', () => {
+    // With the pass on, a deployment that lets a request choose the clock lets one request
+    // count a re-check day far ahead and so stop every contract's activations.
+    expect(toml).not.toMatch(/CLUB_TEST_MODE/);
+    expect(toml).not.toMatch(/CLUB_TRUST_PROXY/);
+  });
+
+  it('writes no secret', () => {
+    for (const name of [
+      'CLUB_SETUP_KEY',
+      'CLUB_SECRET',
+      'CLUB_MANAGED_SECRET',
+      'CLUB_MANAGED_ADMIN_KEY',
+      'CLUB_PASS_VERIFICATION_SECRET',
+      'CLUB_PASS_SEALING_SECRET',
+    ]) {
+      const assigned = toml
+        .split('\n')
+        .some((line) => line.replace(/\s/g, '').startsWith(`${name}=`));
+      expect({ name, assigned }).toEqual({ name, assigned: false });
+    }
+  });
+});

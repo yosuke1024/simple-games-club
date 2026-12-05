@@ -1,7 +1,8 @@
 /**
  * Entry point: read the environment, open the one database on the volume,
- * listen. `SIGTERM` closes the listener and the database — the platform's
- * redeploy sends exactly that.
+ * listen. `SIGTERM` closes the listener, waits for work started after earlier
+ * answers (pass re-checks), then closes the database — the platform's redeploy
+ * sends exactly that.
  */
 import { createServer } from 'node:http';
 import { join } from 'node:path';
@@ -31,9 +32,13 @@ const shutdown = (): void => {
   if (closing) return;
   closing = true;
   server.close(() => {
-    app.close();
-    db.close();
-    process.exit(0);
+    // Within the guard below: a re-check still waiting on remote-signaling after five seconds
+    // is cut off, and its row is picked again by a later request once its lease has passed.
+    void app.settle().finally(() => {
+      app.close();
+      db.close();
+      process.exit(0);
+    });
   });
   setTimeout(() => process.exit(0), 5000).unref();
 };

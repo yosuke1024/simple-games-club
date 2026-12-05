@@ -46,11 +46,14 @@ import {
   adminPass,
   adminPassList,
   adminPassLookup,
+  adminPassRevoke,
   forceRequired,
   getPasses,
   passStats,
   recoverPass,
   renewOwnerGuarded,
+  scheduleRechecks,
+  type Defer,
   type PassContext,
 } from './passRoutes.js';
 import type { PassFetch } from './passVerifier.js';
@@ -154,8 +157,14 @@ export function createManagedApi(options: {
   transport: ManagedTransport;
   /** The pass ledger, its settings and the verifier transport; absent where nothing built them. */
   passes?: { ledger: PassLedger; settings: PassSettings; verifier: PassFetch | null } | null;
+  /**
+   * Runs work after the answer has left: the pass refund re-checks, the one thing this service
+   * does beyond answering. Without it nothing is re-checked.
+   */
+  defer?: Defer;
 }): ManagedApi {
   const { store, config, transport } = options;
+  const defer = options.defer ?? null;
   // Without a ledger the service has no pass routes at all: 404 `not_found`.
   const passes = options.passes ?? null;
   const ownerLimiter = new RateLimiter(60, 60_000);
@@ -319,6 +328,11 @@ export function createManagedApi(options: {
         )
           throw inactive();
       };
+      // Synchronous and never throwing: a due re-check starts after this request's answer.
+      const recheck = (ownerId: string): void => {
+        if (passes === null) return;
+        scheduleRechecks({ store, ...passes, defer }, ownerId, request.now);
+      };
       const requireFloor = (owner: ManagedOwner, clubId: string): void => {
         if (active(owner, request.now)) return;
         if (!lapsed(owner, request.now) || floorClubId(store.clubs(owner.id)) !== clubId)
@@ -338,6 +352,8 @@ export function createManagedApi(options: {
           if (club === null || club.status !== 'ready') throw notFound('no such club');
           const holder = store.owner(club.ownerId);
           if (holder === null) throw notFound('no such club');
+          // A member's request re-checks the holder's passes too, refused below or not.
+          recheck(holder.id);
           const apiPath = '/' + tenantPath[2]!.split('/').filter(Boolean).join('/');
           if (apiPath === '/api/v1/claim')
             throw forbidden('managed clubs are created by their contract holder');
@@ -508,6 +524,7 @@ export function createManagedApi(options: {
           const existing = store.ownerByToken(tokenHash);
           if (existing !== null) {
             if (!ownerLimiter.allow(existing.id, request.now.getTime())) throw rateLimited();
+            recheck(existing.id);
             return json(200, await ownerSpace(existing.id));
           }
           // Keep an opaque bootstrap reference after rotation. Replaying a revoked key
@@ -661,6 +678,7 @@ export function createManagedApi(options: {
         }
         if (method === 'GET' && path === `${MANAGED_PREFIX}/owner`) {
           const owner = ownerAuth();
+          recheck(owner.id);
           return json(200, await ownerSpace(owner.id));
         }
         const context =
@@ -689,6 +707,7 @@ export function createManagedApi(options: {
                   bodyRead = true;
                   return readJsonObject(request.body, limit);
                 },
+                defer,
               });
         if (context !== null && path.startsWith(`${MANAGED_PREFIX}/passes`)) {
           if (method === 'GET' && path === `${MANAGED_PREFIX}/passes`) return getPasses(context());
@@ -702,11 +721,17 @@ export function createManagedApi(options: {
             return adminPassList(context());
           if (method === 'POST' && path === `${MANAGED_PREFIX}/admin/passes/lookup`)
             return await adminPassLookup(context());
-          const one = new RegExp(`^${MANAGED_PREFIX}/admin/passes/([0-9a-f]{32})$`).exec(path);
-          if (method === 'GET' && one !== null) return adminPass(context(), one[1]!);
+          const one = new RegExp(`^${MANAGED_PREFIX}/admin/passes/([0-9a-f]{32})(/revoke)?$`).exec(
+            path,
+          );
+          if (method === 'GET' && one !== null && one[2] === undefined)
+            return adminPass(context(), one[1]!);
+          if (method === 'POST' && one !== null && one[2] !== undefined)
+            return adminPassRevoke(context(), one[1]!);
         }
         if (method === 'POST' && path === `${MANAGED_PREFIX}/clubs`) {
           let owner = ownerAuth();
+          recheck(owner.id);
           if (!active(owner, request.now) && !lapsed(owner, request.now)) throw inactive();
           const input = await body();
           owner = ownerAfterAwait(owner.id);
@@ -771,6 +796,7 @@ export function createManagedApi(options: {
         );
         if (method === 'POST' && connect !== null) {
           let owner = ownerAuth();
+          recheck(owner.id);
           const club = store.club(connect[1]!);
           if (club === null || club.ownerId !== owner.id) throw notFound('no such club');
           return await withClubMutation(club.id, async () => {

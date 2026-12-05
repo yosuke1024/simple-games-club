@@ -45,6 +45,12 @@ export interface TestServer {
   url: string;
   clock: Clock;
   api(path: string, init?: RequestInit_): Promise<Reply>;
+  /**
+   * Node: resolves once the work started after earlier answers (pass re-checks) has finished.
+   * Workers: that work runs under the Durable Object's `waitUntil`, which nothing outside workerd
+   * can await, so this resolves at once and a test polls for the result instead.
+   */
+  settle(): Promise<void>;
   /** Restarts the server on the same database, optionally with new env-like settings. */
   reopen(overrides?: Partial<ServerOptions>): Promise<void>;
   close(): Promise<void>;
