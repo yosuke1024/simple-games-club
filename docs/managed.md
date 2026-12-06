@@ -614,9 +614,11 @@ These are accepted limits; nothing here tries to close them.
    arithmetic cuts at the moment the refund is found, so the days between the refund
    and its detection are never subtracted. A re-check runs only when a request
    reaches the contract or its clubs.
-2. **A refund more than 90 days after applying is never found automatically** (the
-   last re-check is at day 90); the contract keeps the whole 12 months of that pass
-   unless the operator acts.
+2. **A refund made after a pass's last re-check is never found automatically**; the
+   contract keeps the rest of that pass's 12 months unless the operator acts. The
+   last re-check is the first one answered 90 days or more after applying: at day 90
+   on a contract in use, and at the next request, however late, on a contract nobody
+   reached around then. That late re-check finds a refund whenever it was made.
 3. **Buying, refunding and buying again keeps the detection delay on every cycle.**
    With the refund made at once: about 3 days for an acknowledged Android or an iOS
    pass (found at the first re-check), about 3 days 6 hours for an Android pass the
@@ -673,8 +675,10 @@ Each applied pass is asked about again, through remote-signaling's look-up of th
 stored reference, at fixed points after it was applied: 3, 17, 31, 45, 59, 73, 87
 and 90 days. The first point of an Android pass the store did not report
 acknowledged is 3 days 6 hours, after Play's automatic refund. The points are fixed
-from the time of applying, so a contract that was idle for weeks does one re-check,
-not a burst. After day 90 a pass is not asked about again.
+from the time of applying, so a contract nobody reached for weeks does one re-check
+at its next request, not a burst; an overdue re-check is done late, never dropped.
+The first re-check answered 90 days or more after applying is the last: after it a
+pass is not asked about again.
 
 Nothing runs on a schedule. A due pass is re-checked only when a request reaches its
 contract or its clubs: `GET /owner`, `POST /trial` with an existing key,

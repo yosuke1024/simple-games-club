@@ -326,6 +326,42 @@ describe('when a re-check starts', { timeout: 60_000 }, () => {
     expect(rechecks()).toHaveLength(count);
   });
 
+  it('asks a contract nobody reached once, however late: past day 90 that check is the last', async () => {
+    await start();
+    const who = await owner();
+    const id = await buy(who, () => android(TOKEN), { acknowledged: true });
+    // No request for 120 days: the day-3 check is still owed, and it is not dropped.
+    at(day(120));
+    await ownerRead(who);
+    const pass = await rechecked(id, 1);
+    expect(pass).toMatchObject({ state: 'applied', verifiedAt: day(120), nextCheck: null });
+    at(day(121));
+    await ownerRead(who);
+    await server.settle();
+    at(day(200));
+    await ownerRead(who);
+    await server.settle();
+    expect(rechecks()).toHaveLength(1);
+  });
+
+  it('applies the refund that late check finds, whenever the refund was made', async () => {
+    await start();
+    const who = await owner();
+    const id = await buy(who, () => android(TOKEN), { acknowledged: true });
+    expect(await expiryOf(who)).toBe('2027-09-09T09:00:00.000Z');
+    lookups({ state: 'refunded' });
+    at(day(120));
+    await ownerRead(who);
+    const pass = await eventually(
+      () => passOf(id),
+      (row) => row.state === 'revoked',
+    );
+    expect(pass).toMatchObject({ state: 'revoked', verifiedAt: day(120), nextCheck: null });
+    // The 120 days used are kept; the rest of the pass is taken.
+    expect(await expiryOf(who)).toBe(day(120));
+    expect(await marksOf(id)).toEqual([]);
+  });
+
   it('starts at most two from one request, and each row once while its lease holds', async () => {
     await start();
     const who = await owner();
