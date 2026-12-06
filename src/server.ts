@@ -1,8 +1,8 @@
 /**
  * Entry point: read the environment, open the one database on the volume,
- * listen. `SIGTERM` closes the listener, waits for work started after earlier
- * answers (pass re-checks), then closes the database — the platform's redeploy
- * sends exactly that.
+ * listen. `SIGTERM` closes the listener, waits for work earlier answers did
+ * not wait for (pass re-checks), then closes the database — the platform's
+ * redeploy sends exactly that.
  */
 import { createServer } from 'node:http';
 import { join } from 'node:path';

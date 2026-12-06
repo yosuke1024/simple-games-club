@@ -410,7 +410,7 @@ export interface PassContext {
   adminAuth(): void;
   /** Marks the body as read (so it is not drained again) and reads it as one JSON object. */
   readBody(limit: number): Promise<JsonObject>;
-  /** Runs work after the answer (re-checks); null where the host gave none. */
+  /** Starts work the answer does not wait for (re-checks); null where the host gave none. */
   defer: Defer | null;
 }
 
@@ -881,8 +881,8 @@ function keyReplaced(ctx: PassContext, ownerId: string, tokenHash: string): bool
 // ---------------------------------------------------------------------------------------------
 
 /**
- * Runs a task after the answer has left: `waitUntil` on Workers, a tracked promise on Node. The
- * task never rejects; nothing waits for it on the request's path.
+ * Starts a task alongside the request without the answer waiting for it: `waitUntil` on Workers,
+ * a tracked promise on Node. The task never rejects; nothing on the request's path awaits it.
  */
 export type Defer = (task: () => Promise<void>) => void;
 
@@ -911,13 +911,25 @@ export type RecheckResult = { kind: RecheckEffect['kind'] } | { kind: 'changed' 
 const isoAfter = (now: Date, ms: number): string => new Date(now.getTime() + ms).toISOString();
 
 /**
+ * One fixed line from a re-check path. A console that throws must neither fail the request that
+ * started the re-check nor turn an answer that waits a day into a counted failure.
+ */
+const recheckLog = (line: string): void => {
+  try {
+    console.error(line);
+  } catch {
+    // Nothing else to do with a line that cannot be written.
+  }
+};
+
+/**
  * The scheduling step, run synchronously by each trigger once the owner (or the club's holder) is
  * known. It never throws and adds no await: a re-check must not fail or delay the request that
  * started it. Nothing is due on almost every request, so the due rows are read outside any block
  * and a block is opened only when one is; the block reads each row again, takes the day's
  * `recheck` unit and leases the row for an hour, so a second request meanwhile asks nothing. Each
- * leased row's task then runs after the answer. Ended sales do not stop re-checks, and test rows
- * are re-checked whether or not new test purchases are accepted.
+ * leased row's task starts at once, and the answer does not wait for it. Ended sales do not stop
+ * re-checks, and test rows are re-checked whether or not new test purchases are accepted.
  */
 export function scheduleRechecks(deps: RecheckDeps, ownerId: string, now: Date): void {
   const on = passesOn(deps);
@@ -941,7 +953,7 @@ export function scheduleRechecks(deps: RecheckDeps, ownerId: string, now: Date):
     }
   } catch {
     // A rolled-back lease leaves the row due, and the next request tries again.
-    console.error('pass recheck scheduling failed');
+    recheckLog('pass recheck scheduling failed');
   }
 }
 
@@ -992,7 +1004,7 @@ async function recheckEffect(deps: RecheckTaskDeps, row: PassRow): Promise<Reche
   } catch {
     // Only a changed sealing secret or a damaged row gets here; asking again will not help,
     // so these count toward the give-up mark and the operator hears of it.
-    console.error('pass reference could not be opened');
+    recheckLog('pass reference could not be opened');
     return { kind: 'failed' };
   }
   const outcome = await callVerifier(
@@ -1022,7 +1034,7 @@ async function recheckEffect(deps: RecheckTaskDeps, row: PassRow): Promise<Reche
   }
   if (outcome.kind === 'transport') return { kind: 'failed' };
   if (outcome.kind === 'product') {
-    console.error('pass verifier answered another product');
+    recheckLog('pass verifier answered another product');
     return { kind: 'later' };
   }
   switch (outcome.code) {
@@ -1035,7 +1047,7 @@ async function recheckEffect(deps: RecheckTaskDeps, row: PassRow): Promise<Reche
     default:
       // The budget, or a configuration refusal: one of the service's fixed codes, never text
       // from its answer.
-      console.error(`pass verification refused: ${outcome.code}`);
+      recheckLog(`pass verification refused: ${outcome.code}`);
       return { kind: 'later' };
   }
 }
@@ -1057,7 +1069,8 @@ function failOnce(ledger: PassLedger, row: PassRow, now: Date): void {
 /**
  * The result block. The row is read again: a refund found by `activate` or `recover`, or a
  * deleted contract, while this task waited on the service means there is nothing left to
- * write. Returns what it did; throws nothing by design.
+ * write, and so does a lease another request has taken over (a refund excepted). `row` is the
+ * leased row, its `nextCheck` the lease. Returns what it did; throws nothing by design.
  */
 export function recheckBody(
   deps: PassBlockDeps,
@@ -1075,6 +1088,10 @@ export function recheckBody(
   ) {
     return { kind: 'changed' };
   }
+  // Any other result belongs to the task still holding the row's lease: one whose lease ran out
+  // and was taken by a later request must not overwrite what that request's task decided. A
+  // refund does not un-happen, so it applies whoever holds the lease.
+  if (effect.kind !== 'refunded' && current.nextCheck !== row.nextCheck) return { kind: 'changed' };
   const at = now.toISOString();
   switch (effect.kind) {
     case 'verified':
@@ -1148,11 +1165,7 @@ export function recordRecheckFailure(
  */
 export const onRecheckError =
   (deps: Pick<PassBlockDeps, 'ledger'>, leased: PassRow, now: Date) => (): void => {
-    try {
-      console.error('pass recheck failed');
-    } catch {
-      // A console that throws must not keep the failure from being counted.
-    }
+    recheckLog('pass recheck failed');
     try {
       deps.ledger.atomic(() => recordRecheckFailure(deps, leased, now));
     } catch {
@@ -1232,9 +1245,10 @@ export function adminPass(ctx: PassContext, id: string): ApiResponse {
 
 /**
  * `POST /admin/passes/:id/revoke`: the refund rule applied by the operator to a test purchase
- * (app review's, a license tester's), which would otherwise stay applied until a re-check finds
- * the store's refund. A production purchase is revoked only by the store's own refund. The body
- * is not read. Sent again, it answers the same and changes nothing.
+ * (App Review's, or one by a tester or sandbox account the publisher let in), which would
+ * otherwise stay applied until a re-check finds the store's refund. A production purchase is
+ * revoked only by the store's own refund. The body is not read. Sent again, it answers the same
+ * and changes nothing.
  */
 export function adminPassRevoke(ctx: PassContext, id: string): ApiResponse {
   ctx.adminAuth();

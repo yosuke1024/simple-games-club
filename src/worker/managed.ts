@@ -131,7 +131,7 @@ export class ManagedDirectoryObject extends DurableObject<Env> {
       store,
       config,
       passes: { ledger, settings, verifier },
-      // No alarm and no schedule: a re-check runs only after a request's answer. A task cut off
+      // No alarm and no schedule: a re-check starts only with a request. A task cut off
       // keeps its lease, and a later request picks the row again.
       defer: (task) => ctx.waitUntil(task()),
       transport: {

@@ -285,6 +285,14 @@ function applePayload(
 const purchaseInvalid = { status: 400, body: { error: 'purchase-invalid' } } as const;
 const purchaseNotFound = { status: 404, body: { error: 'purchase-not-found' } } as const;
 
+/**
+ * The calls that carried a store proof (activate, preconsume, recover), without the re-check
+ * lookups: a re-check started by a request lands when it lands, so a count of proof calls stays
+ * exact whether or not one has.
+ */
+export const proofCalls = (stub: Pick<PassStub, 'calls'>): StubCall[] =>
+  stub.calls.filter((call) => call.lookup === undefined);
+
 /** Thrown for a scripted answer the service could never give; `handle` records it. */
 class Impossible extends Error {}
 

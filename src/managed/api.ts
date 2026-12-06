@@ -158,8 +158,8 @@ export function createManagedApi(options: {
   /** The pass ledger, its settings and the verifier transport; absent where nothing built them. */
   passes?: { ledger: PassLedger; settings: PassSettings; verifier: PassFetch | null } | null;
   /**
-   * Runs work after the answer has left: the pass refund re-checks, the one thing this service
-   * does beyond answering. Without it nothing is re-checked.
+   * Starts work alongside a request that the answer does not wait for: the pass refund re-checks,
+   * the one thing this service does beyond answering. Without it nothing is re-checked.
    */
   defer?: Defer;
 }): ManagedApi {
@@ -328,7 +328,8 @@ export function createManagedApi(options: {
         )
           throw inactive();
       };
-      // Synchronous and never throwing: a due re-check starts after this request's answer.
+      // Synchronous and never throwing: a due re-check starts with this request, and the answer
+      // does not wait for it.
       const recheck = (ownerId: string): void => {
         if (passes === null) return;
         scheduleRechecks({ store, ...passes, defer }, ownerId, request.now);

@@ -2,7 +2,8 @@
 # managed Club Houses on one origin) on its workers.dev address, with its own
 # Durable Objects, so a release can be walked through end to end — create a Trial,
 # invite, join, play — before club.pixapps.ai changes. Keep it in step with
-# wrangler.toml; only the address, the object name and the client origins differ.
+# wrangler.toml; only the address, the object name, the client origins and the
+# pass cap percent differ.
 #
 # Set on this deployment (never the production values, with the one exception
 # named below):

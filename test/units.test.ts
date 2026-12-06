@@ -273,8 +273,9 @@ describe('the pass settings of both Cloudflare deployments', () => {
 
   it('never write a pass secret, in either', () => {
     for (const file of files) {
-      expect(tomlOf(file)).not.toMatch(/^\s*CLUB_PASS_VERIFICATION_SECRET\s*=/m);
-      expect(tomlOf(file)).not.toMatch(/^\s*CLUB_PASS_SEALING_SECRET\s*=/m);
+      // Anywhere outside a comment: a quoted key or an inline table sets a variable too.
+      expect(tomlOf(file)).not.toMatch(/CLUB_PASS_VERIFICATION_SECRET/);
+      expect(tomlOf(file)).not.toMatch(/CLUB_PASS_SEALING_SECRET/);
     }
   });
 
@@ -292,8 +293,35 @@ describe('the pass settings of both Cloudflare deployments', () => {
     expect(tomlOf('wrangler.toml')).not.toMatch(/CLUB_PASS_CAP_PERCENT/);
   });
 
-  it('schedule nothing in either: a re-check runs only after a request', () => {
-    for (const file of files) expect(tomlOf(file)).not.toMatch(/^\s*\[triggers\]/m);
+  it('schedule nothing in either: a re-check starts only with a request', () => {
+    for (const file of files) {
+      // Neither the table nor the same key written inline or quoted: the words do not appear.
+      expect(tomlOf(file)).not.toMatch(/triggers/);
+      expect(tomlOf(file)).not.toMatch(/crons/);
+    }
+  });
+
+  it('set exactly the pass names they mean to, and no account id', () => {
+    const expected: Record<string, string[]> = {
+      'wrangler.toml': [
+        'CLUB_PASS_PRODUCT_ANDROID',
+        'CLUB_PASS_PRODUCT_IOS',
+        'CLUB_PASS_TEST_PURCHASES',
+      ],
+      'wrangler.staging.toml': [
+        'CLUB_PASS_CAP_PERCENT',
+        'CLUB_PASS_PRODUCT_ANDROID',
+        'CLUB_PASS_PRODUCT_IOS',
+        'CLUB_PASS_TEST_PURCHASES',
+      ],
+    };
+    for (const file of files) {
+      // Every pass name outside a comment, however the key is written (bare, quoted, inline).
+      const named = new Set(tomlOf(file).match(/CLUB_PASS_[A-Z0-9_]*/g) ?? []);
+      // A sales end, a verification URL or a proof window set here would change every deploy.
+      expect({ file, names: [...named].sort() }).toEqual({ file, names: expected[file] });
+      expect(tomlOf(file)).not.toMatch(/account_id/);
+    }
   });
 });
 
@@ -316,10 +344,8 @@ describe('wrangler.staging.toml (the staging deployment)', () => {
       'CLUB_PASS_VERIFICATION_SECRET',
       'CLUB_PASS_SEALING_SECRET',
     ]) {
-      const assigned = toml
-        .split('\n')
-        .some((line) => line.replace(/\s/g, '').startsWith(`${name}=`));
-      expect({ name, assigned }).toEqual({ name, assigned: false });
+      // Anywhere outside a comment, so a quoted key or an inline table is seen too.
+      expect({ name, named: toml.includes(name) }).toEqual({ name, named: false });
     }
   });
 });

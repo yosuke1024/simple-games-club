@@ -1,14 +1,16 @@
 /**
  * Refund re-checks (managed-clubs.md §9「返金」), on Node and on workerd alike, against a fake
  * verification service: when a request starts one, what each answer does to the row, and what
- * never starts one. A re-check runs after the answer of the request that started it — a tracked
- * promise on Node, `waitUntil` on Workers — so a test waits for its result: `settle()` on Node,
- * polling on Workers. Whether a re-check starts at all is decided before the answer leaves, so
+ * never starts one. A re-check starts with the request, and its answer does not wait for it —
+ * a tracked promise on Node, `waitUntil` on Workers — so a test waits for its result: `settle()`
+ * on Node, polling on Workers. Whether a re-check starts at all is decided before the answer leaves, so
  * "nothing started" is asserted at once. Every token, transaction id and order id is fabricated.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { candidateId } from '../src/managed/pass.js';
 import {
   MANAGED_ADMIN_KEY,
+  PASS_PRODUCT,
   startServer,
   type PassOptions,
   type Reply,
@@ -404,6 +406,50 @@ describe('when a re-check starts', { timeout: 60_000 }, () => {
     expect(pass.nextCheck).toBe(day(17));
     expect(rechecks()).toHaveLength(14);
   });
+
+  it('starts the two due earliest, whatever their ids', async () => {
+    await start();
+    const who = await owner();
+    // Ordered by id, the latest bought is the middle one: picked by id either way, never by time.
+    const [low, middle, high] = [TOKEN, TOKEN_2, TOKEN_3].sort((a, b) => {
+      const [x, y] = [a, b].map((t) => candidateId('android', 'production', PASS_PRODUCT, t));
+      return x! < y! ? -1 : 1;
+    });
+    at(APPLIED);
+    const first = await buy(who, () => android(low!), { acknowledged: true });
+    at(day(0, HOUR));
+    const second = await buy(who, () => android(high!), { acknowledged: true });
+    at(day(0, 2 * HOUR));
+    const latest = await buy(who, () => android(middle!), { acknowledged: true });
+    stub.hold();
+    at(day(3, 2 * HOUR));
+    await ownerRead(who);
+    // Decided before the answer: the two earliest leased, the latest still due at its point.
+    expect(
+      await Promise.all([first, second, latest].map(async (id) => (await passOf(id)).nextCheck)),
+    ).toEqual([day(3, 3 * HOUR), day(3, 3 * HOUR), day(3, 2 * HOUR)]);
+  });
+
+  it('starts a contract’s own due passes, never another contract’s', async () => {
+    await start();
+    const other = await owner();
+    const others = [
+      await buy(other, () => android(TOKEN), { acknowledged: true }),
+      await buy(other, () => android(TOKEN_2), { acknowledged: true }),
+    ];
+    at(day(0, HOUR));
+    const who = await owner();
+    const id = await buy(who, () => android(TOKEN_3), { acknowledged: true });
+    stub.hold();
+    // The other contract's two passes have been due an hour longer.
+    at(day(3, HOUR));
+    await ownerRead(who);
+    expect((await passOf(id)).nextCheck).toBe(day(3, 2 * HOUR));
+    for (const pass of others) expect((await passOf(pass)).nextCheck).toBe(day(3));
+    stub.release();
+    expect(await rechecked(id, 1)).toMatchObject({ verifiedAt: day(3, HOUR) });
+    expect(rechecks().map((call) => call.lookup!.reference)).toEqual([TOKEN_3]);
+  });
 });
 
 describe('the requests that start one', { timeout: 60_000 }, () => {
@@ -528,6 +574,48 @@ describe('the requests that start one', { timeout: 60_000 }, () => {
     // It was due all along.
     await ownerRead(who);
     await startedOnce(id);
+  });
+
+  it('not a recovery that finds the contract by one of its due passes', async () => {
+    await start();
+    const who = await owner();
+    const binding = await bindingOf(who);
+    const recovered = await buy(who, () => android(TOKEN), { acknowledged: true });
+    const other = await buy(who, () => android(TOKEN_2), { acknowledged: true });
+    at(day(3));
+    stub.respond((call) => ok(call, { binding, acknowledged: true }));
+    const reply = await server.api(`${ROOT}/passes/recover`, {
+      body: android(TOKEN),
+      headers: { 'X-Forwarded-For': '192.0.2.51' },
+    });
+    expect(reply.status).toBe(200);
+    // Decided before the answer: neither pass was leased.
+    expect((await passOf(other)).nextCheck).toBe(day(3));
+    expect((await passOf(recovered)).nextCheck).toBe(day(3));
+    await server.settle();
+    expect(rechecks()).toEqual([]);
+    // Both were due all along: the recovered key's first request starts them.
+    expect((await ownerRead({ id: who.id, token: reply.json.ownerToken })).status).toBe(200);
+    expect(await rechecked(other, 2)).toMatchObject({ verifiedAt: day(3), nextCheck: day(17) });
+  });
+
+  it('not an owner request the owner limit refuses', async () => {
+    await start();
+    const { who, id } = await due();
+    // Sixty requests a minute, all just before the pass is due.
+    at(day(3, -1));
+    for (let n = 0; n < 60; n += 1) expect((await ownerRead(who)).status).toBe(200);
+    at(day(3));
+    expect((await ownerRead(who)).status).toBe(429);
+    expect((await passOf(id)).nextCheck).toBe(day(3));
+    await server.settle();
+    expect(rechecks()).toEqual([]);
+    at(day(3, 60_000));
+    expect((await ownerRead(who)).status).toBe(200);
+    expect(await rechecked(id, 1)).toMatchObject({
+      verifiedAt: day(3, 60_000),
+      nextCheck: day(17),
+    });
   });
 });
 
@@ -668,6 +756,57 @@ describe('what each answer does', { timeout: 60_000 }, () => {
     ]);
   });
 
+  it('an answer that waits a day keeps the failures counted so far', async () => {
+    await start();
+    const who = await owner();
+    const id = await buy(who, () => android(TOKEN), { acknowledged: true });
+    fixedLookups({ status: 503, body: { error: 'purchase-unavailable' } });
+    at(day(3));
+    await ownerRead(who);
+    expect((await rechecked(id, 1)).checkFailures).toBe(1);
+    const waits: Array<() => void> = [
+      () => fixedLookups({ status: 401, body: { error: 'credential' } }),
+      () => lookups({ impossibleProductId: 'another_product' }),
+      () => fixedLookups({ status: 429, body: { error: 'budget' } }),
+    ];
+    for (const [n, script] of waits.entries()) {
+      script();
+      at(day(4 + n));
+      await ownerRead(who);
+      const pass = await rechecked(id, n + 2);
+      expect([n, pass.checkFailures, pass.nextCheck]).toEqual([n, 1, day(5 + n)]);
+    }
+  });
+
+  it('records the acknowledgement as the store answers it', async () => {
+    await start();
+    const who = await owner();
+    const id = await buy(who, () => android(TOKEN), { acknowledged: true });
+    lookups({ acknowledged: false });
+    at(day(3));
+    await ownerRead(who);
+    expect(await rechecked(id, 1)).toMatchObject({ acknowledged: false, nextCheck: day(17) });
+    lookups({ acknowledged: true });
+    at(day(17));
+    await ownerRead(who);
+    expect(await rechecked(id, 2)).toMatchObject({ acknowledged: true, nextCheck: day(31) });
+  });
+
+  it('expects the product of the pass’s own platform', async () => {
+    // The Android product is the one the fake service answers; the iOS one differs.
+    await start({ products: { ios: 'club_pass_ios_only', android: PASS_PRODUCT } });
+    const who = await owner();
+    const id = await buy(who, () => android(TOKEN), { acknowledged: true });
+    at(day(3));
+    await ownerRead(who);
+    expect(await rechecked(id, 1)).toMatchObject({
+      verifiedAt: day(3),
+      nextCheck: day(17),
+      checkFailures: 0,
+    });
+    expect(errors).not.toHaveBeenCalled();
+  });
+
   it('seven failures in a row: the operator’s mark, and no more re-checks', async () => {
     await start();
     const who = await owner();
@@ -767,6 +906,23 @@ describe('what does not stop or start re-checks', { timeout: 60_000 }, () => {
     await server.reopen({ passes: { stub } });
     await ownerRead(who);
     expect(await rechecked(id, 1)).toMatchObject({ verifiedAt: day(3), nextCheck: day(17) });
+  });
+
+  it('a server that reaches the service but lacks a secret asks nothing', async () => {
+    await start();
+    const who = await owner();
+    const id = await buy(who, () => android(TOKEN), { acknowledged: true });
+    // The address (or the binding) is there, the sealing secret is not: passes are off.
+    await server.reopen({ passes: { stub, omit: ['CLUB_PASS_SEALING_SECRET'] } });
+    at(day(3));
+    expect((await ownerRead(who)).status).toBe(200);
+    // Decided before the answer: no lease. This is the line that can fail on both runtimes.
+    expect((await passOf(id)).nextCheck).toBe(day(3));
+    // Node waits for anything started; on Workers `settle()` returns at once, so there the
+    // next line only repeats what the missing lease already showed.
+    await server.settle();
+    expect(rechecks()).toEqual([]);
+    expect(errors).not.toHaveBeenCalled();
   });
 
   it('ended sales', async () => {

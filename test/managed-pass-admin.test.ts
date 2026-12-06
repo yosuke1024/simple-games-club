@@ -578,17 +578,67 @@ describe('POST /admin/passes/:id/revoke', () => {
     expect(await expiryOf(who)).toBe('2026-09-09T09:00:00.000Z');
   });
 
-  it('leaves a revoked pass out of the re-checks', async () => {
+  // The timeout sits above the ten-second wait below.
+  it('leaves a revoked pass out of the re-checks', { timeout: 30_000 }, async () => {
     await start({ testPurchases: 'accept' });
     const who = await owner();
     const id = await buy(who, android(TOKEN), { environment: 'test' });
+    // A pass of the same contract left applied: its re-check shows the request started them.
+    const kept = await buy(who, android(TOKEN_2), { environment: 'test' });
     expect((await revoke(id)).status).toBe(200);
     // Past the first re-check point: an owner request would start one for an applied pass.
     server.clock.advance(4 * 86_400_000);
+    const now = server.clock.now.toISOString();
     expect((await server.api(`${ROOT}/owner`, { token: who.token })).status).toBe(200);
     await server.settle();
-    expect(stub.calls.filter((call) => call.kind === 'recheck')).toEqual([]);
+    // Workers: nothing outside workerd awaits the re-check. Wait on the stub first — no request,
+    // so the wait does not spend the operator's rate limit — then for the kept pass's result.
+    const rechecks = () => stub.calls.filter((call) => call.kind === 'recheck');
+    const until = Date.now() + 10_000;
+    while (rechecks().length === 0 && Date.now() < until) {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    for (let tries = 0; tries < 20 && (await passOf(kept)).pass.verifiedAt !== now; tries += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    expect((await passOf(kept)).pass.verifiedAt).toBe(now);
+    expect(rechecks().map((call) => call.lookup)).toEqual([
+      { platform: 'android', environment: 'test', reference: TOKEN_2 },
+    ]);
     expect((await passOf(id)).pass).toMatchObject({ state: 'revoked', nextCheck: null });
+  });
+
+  it('does not read the body: a malformed one is answered the same', async () => {
+    await start({ testPurchases: 'accept' });
+    const who = await owner();
+    const id = await buy(who, android(TOKEN), { environment: 'test' });
+    const reply = await server.api(`${ROOT}/admin/passes/${id}/revoke`, {
+      method: 'POST',
+      token: MANAGED_ADMIN_KEY,
+      headers: { 'Content-Type': 'application/json' },
+      raw: '{"not json',
+    });
+    expect(reply.status).toBe(200);
+    expect(reply.json.pass).toMatchObject({ id, state: 'revoked' });
+  });
+
+  it('is POST only: another method on the revoke path revokes nothing', async () => {
+    await start({ testPurchases: 'accept' });
+    const who = await owner();
+    const id = await buy(who, android(TOKEN), { environment: 'test' });
+    for (const method of ['GET', 'PUT', 'DELETE', 'PATCH']) {
+      const reply = await admin(`/admin/passes/${id}/revoke`, { method });
+      // What the router answers for any other method on a path it does not serve.
+      const elsewhere = await admin(`/admin/passes/${id}/nothing`, { method });
+      expect([method, reply.status, reply.json]).toEqual([
+        method,
+        elsewhere.status,
+        elsewhere.json,
+      ]);
+      expect([method, reply.status]).toEqual([method, 404]);
+    }
+    expect((await passOf(id)).pass.state).toBe('applied');
+    expect(await expiryOf(who)).toBe('2027-09-09T09:00:00.000Z');
   });
 });
 

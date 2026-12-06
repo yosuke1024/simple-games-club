@@ -61,7 +61,7 @@ export function createNodeManaged(
   const settings = passSettingsFrom(config.passEnv ?? {}, managed, false);
   const verifier: PassFetch | null =
     settings.url === null ? null : (url, init) => globalThis.fetch(url, init);
-  // Work started after an answer (the pass re-checks), kept so shutdown can wait for it before
+  // Work an answer did not wait for (the pass re-checks), kept so shutdown can wait for it before
   // the registry closes. A task never rejects; the handlers below only keep the set tidy.
   const running = new Set<Promise<void>>();
   const api = createManagedApi({

@@ -27,7 +27,7 @@ export interface AppOptions {
 export interface App {
   handle: (req: IncomingMessage, res: ServerResponse) => void;
   store: Store;
-  /** Resolves once the work started after earlier answers (pass re-checks) has finished. */
+  /** Resolves once the work earlier answers did not wait for (pass re-checks) has finished. */
   settle(): Promise<void>;
   close(): void;
 }

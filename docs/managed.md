@@ -52,7 +52,8 @@ service, not two addresses). Managed requests are `/api/v1/managed/*` and `/club
 Public club keeps `/api/*` and its own Durable Object. The managed classes are added as
 migration `v2`; `v1` is never edited. `wrangler.staging.toml` is the same Worker on its
 workers.dev address with its own objects and secrets, for walking a release through before
-club.pixapps.ai changes.
+club.pixapps.ai changes. The one secret it shares with production is the pass verification
+secret (see the pass settings below).
 
 Before deploying `wrangler.toml` with managed hosting, put both managed secrets on the
 `simple-games-club` Worker. Without them the managed routes answer 500; the Public club
@@ -73,7 +74,7 @@ is unaffected.
 | `CLUB_PASS_PRODUCT_IOS`, `CLUB_PASS_PRODUCT_ANDROID` | The store product ids, `^[a-z0-9_.]{1,100}$`; both files set `club_pass_12m`                                                                                                                                   |
 | `CLUB_PASS_CAP_PERCENT`                              | Absent → 100; an integer 3–100 scales the day caps and unpaid shares (`max(1, floor(default × p / 100))`); any other value disables the pass                                                                   |
 | `CLUB_PASS_SALES`                                    | Absent or `open` → open; `ended` → ended; any other value → ended and one log line                                                                                                                             |
-| `CLUB_PASS_TEST_PURCHASES`                           | `accept` accepts store test purchases; anything else, absent included, refuses them; both files set `accept`                                                                                                   |
+| `CLUB_PASS_TEST_PURCHASES`                           | `accept` accepts store test purchases; anything else, absent included, refuses them; both files set `accept`; a test pass's effect: [What a paying owner can keep](#what-a-paying-owner-can-keep), item 4      |
 | `CLUB_PASS_RECOVER_PROOF_HOURS`                      | `recover`'s iOS proof window: absent → 24; an integer 0–8,760, `0` turning the rule off; any other value → 24 and one log line                                                                                 |
 
 The pass settings are optional. Without all of them the pass routes answer
@@ -626,8 +627,9 @@ These are accepted limits; nothing here tries to close them.
    production pass until a re-check finds it refunded (a license tester's
    unacknowledged purchase is refunded by Play and found at 3 days 6 hours) or the
    operator revokes it with `POST /admin/passes/:id/revoke`. It does not make the
-   contract paid for the limits above. Only App Review, invite-only TestFlight
-   testers and license testers can make test purchases.
+   contract paid for the limits above. Test purchases are made by App Review and by
+   the people the publisher lets in: TestFlight testers, Play license testers and the
+   publisher's own sandbox accounts.
 
 ### The refund rule
 
@@ -674,7 +676,7 @@ acknowledged is 3 days 6 hours, after Play's automatic refund. The points are fi
 from the time of applying, so a contract that was idle for weeks does one re-check,
 not a burst. After day 90 a pass is not asked about again.
 
-Nothing runs on a schedule. A due pass is re-checked only after a request to its
+Nothing runs on a schedule. A due pass is re-checked only when a request reaches its
 contract or its clubs: `GET /owner`, `POST /trial` with an existing key,
 `POST /clubs`, `POST /clubs/:id/connect`, `GET /passes`, `POST /passes/activate`,
 and every request forwarded to one of the contract's clubs (before the club's own
@@ -682,13 +684,15 @@ checks, so a request the club refuses still counts). `recover`, the operator rou
 and the directory do not start one. A request reads the due passes without a write
 transaction; when one is due it takes, in one transaction and at most 2 per
 request, a unit of the deployment's re-check day cap (450 by default, no unpaid
-share) and a one-hour lease on the pass, then answers. The re-check runs after the
-response, on the request's own time. A re-check never delays or fails its request:
-when picking due passes fails, the request is answered as usual and the line
-`pass recheck scheduling failed` is logged.
+share) and a one-hour lease on the pass. The re-check starts with the request, and
+the answer does not wait for it; the times it records are the request's arrival
+time. A re-check never delays or fails its request: when picking due passes fails,
+the request is answered as usual and the line `pass recheck scheduling failed` is
+logged.
 
 When remote-signaling answers, the pass is read again, and nothing is written unless
-it is still applied to the same contract. Then:
+it is still applied to the same contract. A result is written only by the re-check
+that still holds the pass's lease, except a refund, which always applies. Then:
 
 | remote-signaling answers                                                            | Effect                                                                                |
 | ----------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------- |
@@ -704,8 +708,10 @@ again. A re-check that throws is logged as `pass recheck failed` and counted as 
 failure while the pass still carries its lease. On Workers a re-check runs under
 `waitUntil`; one that is cut off leaves its lease, and a request after the lease
 expires picks the pass again. On Node the server waits for running re-checks before
-it closes the database. Ended sales do not stop re-checks, and existing test passes
-are re-checked on a deployment that refuses new test purchases.
+it closes the database, for at most the five seconds its shutdown allows; one cut
+off there keeps its lease until it expires, as on Workers. Ended sales do not stop
+re-checks, and existing test passes are re-checked on a deployment that refuses new
+test purchases.
 
 What to do about each mark:
 
@@ -715,8 +721,9 @@ What to do about each mark:
   re-checks for that pass; a refund is settled by hand as a `refund_review` is.
 - `store_not_found`: remote-signaling reports the store does not know the purchase.
   Look it up in the store console; settle a refund as a `refund_review`.
-- `store_invalid`: the store refuses the stored Android token. Look the order up in
-  Google Play Console; settle a refund as a `refund_review`.
+- `store_invalid`: the store, through remote-signaling, reports the purchase invalid.
+  Look it up in Google Play Console or with Apple's tools; settle a refund as a
+  `refund_review`.
 
 ### Operator routes
 
