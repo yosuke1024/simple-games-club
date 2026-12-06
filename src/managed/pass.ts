@@ -50,6 +50,14 @@ export const RECOVER_CALLS_PER_DAY = 10;
 export const RECOVER_REISSUES_PER_DAY = 3;
 /** Re-check points, in days after a pass was applied; fixed, so an idle contract does one check, not a burst. */
 export const RECHECK_POINTS: readonly number[] = [3, 17, 31, 45, 59, 73, 87, 90];
+/** Consecutive failed re-checks after which a pass is left to the operator (`recheck_gave_up`). */
+export const RECHECK_GIVE_UP = 7;
+/** At most this many re-checks start from one request, so no request fans out further. */
+export const RECHECKS_PER_REQUEST = 2;
+/** A started re-check holds its row this long, so a second request does not ask again meanwhile. */
+export const RECHECK_LEASE_MS = 3_600_000;
+/** A failed or unanswered re-check is tried again this long after the request that started it. */
+export const RECHECK_RETRY_MS = 86_400_000;
 /**
  * The latest instant an expiry can name. `toISOString` prints later years as `+0YYYYY-…`,
  * which would sort before every four-digit year in the string comparisons the ledger relies on.

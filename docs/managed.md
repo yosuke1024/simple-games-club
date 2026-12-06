@@ -52,20 +52,57 @@ service, not two addresses). Managed requests are `/api/v1/managed/*` and `/club
 Public club keeps `/api/*` and its own Durable Object. The managed classes are added as
 migration `v2`; `v1` is never edited. `wrangler.staging.toml` is the same Worker on its
 workers.dev address with its own objects and secrets, for walking a release through before
-club.pixapps.ai changes.
+club.pixapps.ai changes. The one secret it shares with production is the pass verification
+secret (see the pass settings below).
 
 Before deploying `wrangler.toml` with managed hosting, put both managed secrets on the
 `simple-games-club` Worker. Without them the managed routes answer 500; the Public club
 is unaffected.
 
-| Setting                        | Purpose                                                                                   |
-| ------------------------------ | ----------------------------------------------------------------------------------------- |
-| `CLUB_MANAGED_ENABLED=1`       | Explicitly enables the managed API                                                        |
-| `CLUB_MANAGED_SECRET`          | Stable 32+ character secret for registry token hashes and derived holder credentials      |
-| `CLUB_MANAGED_ADMIN_KEY`       | Separate 32+ character operator credential; must differ from the secret                   |
-| `CLUB_PUBLIC_ORIGIN`           | Public service origin for generated endpoints and invite links: `https://club.pixapps.ai` |
-| `CLUB_CORS_ORIGINS`            | Allowed client origins; the managed example allows `https://pixapps.ai`                   |
-| Client `MANAGED_CLUBS_ENABLED` | Code constant in simple-games `ui/clubFeatures.ts`; the origin is the Public Club House's |
+| Setting                                              | Purpose                                                                                                                                                                                                        |
+| ---------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `CLUB_MANAGED_ENABLED=1`                             | Explicitly enables the managed API                                                                                                                                                                             |
+| `CLUB_MANAGED_SECRET`                                | Stable 32+ character secret for registry token hashes and derived holder credentials                                                                                                                           |
+| `CLUB_MANAGED_ADMIN_KEY`                             | Separate 32+ character operator credential; must differ from the secret                                                                                                                                        |
+| `CLUB_PUBLIC_ORIGIN`                                 | Public service origin for generated endpoints and invite links: `https://club.pixapps.ai`                                                                                                                      |
+| `CLUB_CORS_ORIGINS`                                  | Allowed client origins; the managed example allows `https://pixapps.ai`                                                                                                                                        |
+| Client `MANAGED_CLUBS_ENABLED`                       | Code constant in simple-games `ui/clubFeatures.ts`; the origin is the Public Club House's                                                                                                                      |
+| `PASS_VERIFIER`                                      | Workers service binding to remote-signaling (`simple-games-remote-beta`); the pass verifier's target on Workers                                                                                                |
+| `CLUB_PASS_VERIFICATION_URL`                         | remote-signaling's origin: `https:` on any host, or `http:` only on `localhost`/`127.0.0.1`; no credentials, path `/`, no query or fragment. The only target on Node; on Workers used only without the binding |
+| `CLUB_PASS_VERIFICATION_SECRET`                      | Secret: remote-signaling's `PASS_VERIFICATION_SECRET`, 32–2,048 characters of `A-Za-z0-9_.-`; must differ from both managed secrets                                                                            |
+| `CLUB_PASS_SEALING_SECRET`                           | Secret: 32+ characters, this deployment's own; must differ from both managed secrets and the verification secret, and stay stable                                                                              |
+| `CLUB_PASS_PRODUCT_IOS`, `CLUB_PASS_PRODUCT_ANDROID` | The store product ids, `^[a-z0-9_.]{1,100}$`; both files set `club_pass_12m`                                                                                                                                   |
+| `CLUB_PASS_CAP_PERCENT`                              | Absent → 100; an integer 3–100 scales the day caps and unpaid shares (`max(1, floor(default × p / 100))`); any other value disables the pass                                                                   |
+| `CLUB_PASS_SALES`                                    | Absent or `open` → open; `ended` → ended; any other value → ended and one log line                                                                                                                             |
+| `CLUB_PASS_TEST_PURCHASES`                           | `accept` accepts store test purchases; anything else, absent included, refuses them; both files set `accept`; a test pass's effect: [What a paying owner can keep](#what-a-paying-owner-can-keep), item 4      |
+| `CLUB_PASS_RECOVER_PROOF_HOURS`                      | `recover`'s iOS proof window: absent → 24; an integer 0–8,760, `0` turning the rule off; any other value → 24 and one log line                                                                                 |
+
+The pass settings are optional. Without all of them the pass routes answer
+`enabled: false` or 404 `passes_disabled` and nothing else changes. Keep
+`CLUB_PASS_SEALING_SECRET` stable: changing it makes stored references unreadable
+(their re-checks then end with the `recheck_gave_up` mark) and stored order keys
+unmatched. `wrangler.toml` and `wrangler.staging.toml` set the binding, both
+products and `CLUB_PASS_TEST_PURCHASES = "accept"`; the two secrets are put on each
+deployment:
+
+```sh
+wrangler secret put CLUB_PASS_VERIFICATION_SECRET
+wrangler secret put CLUB_PASS_SEALING_SECRET
+# staging: the same two lines with --config wrangler.staging.toml
+```
+
+The verification secret is the value remote-signaling holds as
+`PASS_VERIFICATION_SECRET`; there is one remote-signaling, so production and staging
+carry the same value for that one name. The sealing secret is each deployment's own.
+Staging also sets `CLUB_PASS_CAP_PERCENT = "10"`: it calls the same remote-signaling,
+whose daily budgets both deployments share.
+
+Deploy order: remote-signaling with the ten-key pass answer (the version that
+returns `orderId`, simple-games PR #345) must be deployed before this service is
+configured for the pass; against the older nine-key answer every verification fails
+the strict parse, purchases answer 503 and re-checks of live passes end with the
+`recheck_gave_up` mark. The bound Worker must exist in the account before a file
+that binds it is deployed.
 
 Do not put either server secret in a client build. The client generates its own
 Trial owner key, or receives an operator-issued key, then obtains separate member credentials scoped to each club. The directory
@@ -83,6 +120,9 @@ Explicit owner reads refresh the bounded set of ready clubs before returning the
 benefit count: at most one tenant read for Trial and three for Basic. They share
 the membership-mutation locks. A failed refresh returns an error instead of a new
 trusted stale count; ordinary gameplay requests do not add this fan-out.
+Pass refund re-checks are the one exception: a due pass is re-checked after the
+response of a request to its contract or clubs, never on a schedule (see
+[Refund re-checks](#refund-re-checks)).
 
 Node uses the same controller and tenant API, with a registry and per-club SQLite
 files under `CLUB_DATA_DIR/managed`. The same contract tests exercise Node and
@@ -132,7 +172,8 @@ email address or other customer profile.
 same reference again returns `owner_exists` instead of creating another contract.
 If the first response was lost, look up the reference and rotate the key. Hand the
 key to the intended owner through an appropriate private channel. This repository
-does not implement that delivery or a billing webhook.
+does not implement that delivery or a billing webhook. No store notification is
+received; refunds are found by re-checks.
 
 Trial uses `validUntil: null` for no expiration; operators may set a timestamp to
 suspend it. Basic requires an ISO timestamp. Upgrade an existing Trial with
@@ -280,17 +321,18 @@ No background owner polling is added. Existing bought ad removal remains indepen
 
 ## 12-month pass
 
-The pass routes answer `enabled: false` or 404 `passes_disabled` until a deployment
-is configured for them; the settings are described when the feature is complete. No
-real store has answered this code: every test uses a stubbed remote-signaling.
+`wrangler.toml` and `wrangler.staging.toml` bind `PASS_VERIFIER` to remote-signaling
+and set the non-secret pass variables; the pass is enabled on a deployment only once
+both secrets are put on it. No real store purchase has been verified by this code;
+tests use a stubbed remote-signaling, and the service-binding call has not been made
+from a deployed Worker.
 
 The contract is simple-games `managed-clubs.md`「パスの API」 and §9. Paths begin
 with `/api/v1/managed`. Errors have the usual `{error: {code, message}}` shape;
 `pass_bound_elsewhere` adds the boolean `appliedElsewhere` inside `error`. Every
 answer is `Cache-Control: no-store`. Request bodies must be `application/json` and at
 most 34,000 bytes (413 `too_large`). This version has `GET /passes`,
-`POST /passes/activate`, `POST /passes/recover` and the operator routes below;
-`POST /admin/passes/:id/revoke` belongs to a later change and answers 404 `not_found`.
+`POST /passes/activate`, `POST /passes/recover` and the operator routes below.
 
 A purchase proof is exactly `{platform: "ios", signedTransaction}` (the StoreKit 2
 JWS: three base64url parts, at most 32,768 characters) or
@@ -340,7 +382,7 @@ other value, or a contract that has no saved binding yet, is 409
 | 200    | `{v: 1, result: "already-applied", …}`                      | Already applied to this contract                                                                                                                                                                                                                  |
 | 202    | `{v: 1, result: "pending"}`                                 | The Android payment is not complete; nothing is stored, the attempt stays counted                                                                                                                                                                 |
 | 400    | `invalid_request`                                           | Body shape or content type (413 `too_large` above 34,000 bytes)                                                                                                                                                                                   |
-| 400    | `purchase_invalid`                                          | Unreadable iOS payload; remote-signaling answers the purchase is invalid or not found; a test purchase on a deployment set to refuse test purchases (a setting described later; nothing written)                                                  |
+| 400    | `purchase_invalid`                                          | Unreadable iOS payload; remote-signaling answers the purchase is invalid or not found; a test purchase on a deployment set to refuse test purchases (`CLUB_PASS_TEST_PURCHASES`; nothing written)                                                 |
 | 401    | `unauthorized`                                              | Bad key, or the key was replaced during the request                                                                                                                                                                                               |
 | 404    | `passes_disabled`                                           | Not configured                                                                                                                                                                                                                                    |
 | 409    | `pass_bound_elsewhere` + `appliedElsewhere`                 | The purchase's binding is not this contract's; `appliedElsewhere` says whether it was applied to another contract                                                                                                                                 |
@@ -465,40 +507,55 @@ setting, the pass code writes only these fixed error lines:
 `pass verifier answered another product` (a 503: the two services disagree on the
 product ids), `pass verification refused: <code>` (a 503: one of remote-signaling's
 fixed refusal codes other than its budget, invalid, not-found or unavailable ones) and
-`pass reference could not be opened` (a stored iOS reference could not be unsealed;
-the purchase is still answered from the ledger, without the transaction id
-comparison).
+`pass reference could not be opened` (a stored reference could not be unsealed: on
+`activate`, an iOS purchase is still answered from the ledger, without the
+transaction id comparison; on a re-check, it counts as a failure). Re-checks add
+`pass verification refused: budget` (remote-signaling's daily budget is used up; the
+re-check waits a day), `pass recheck failed` (a deferred re-check threw; it is
+counted as a failure) and `pass recheck scheduling failed` (the step that picks due
+passes threw; the request is answered as usual).
 
 ### Limits
 
-| Limit                                                                                | Value                                                                | Over it                             |
-| ------------------------------------------------------------------------------------ | -------------------------------------------------------------------- | ----------------------------------- |
-| Owner routes, `GET /passes` and `activate` included                                  | 60 a minute per contract (memory)                                    | 429 `rate_limited`                  |
-| `activate` attempts that reach remote-signaling, `preconsume` included, per contract | 6 per UTC clock hour and 24 per UTC day (registry)                   | 429 `rate_limited`                  |
-| The deployment's day caps (UTC day, registry): one budget for all its contracts      | `activate` 450, `preconsume` 225 (defaults)                          | 503 `pass_verification_unavailable` |
-| The unpaid shares of those caps (registry)                                           | `activate` 300, `preconsume` 75 (defaults)                           | 503 `pass_verification_unavailable` |
-| Attempts of unpaid contracts per client address (memory, sliding)                    | 12 an hour; IPv6 counted by its /64, an IPv4-mapped address as IPv4  | 429 `rate_limited`                  |
-| `recover` requests per client address (memory, sliding), every request               | 10 a minute; IPv6 counted by its /64, an IPv4-mapped address as IPv4 | 429 `rate_limited`                  |
-| `recover` requests that reach remote-signaling, per contract                         | 10 per UTC day (registry)                                            | 429 `rate_limited`                  |
-| Owner keys reissued by `recover`, per contract                                       | 3 per UTC day (registry)                                             | 429 `recover_limited`               |
-| The deployment's `recover` day cap (UTC day, registry)                               | 90 (default)                                                         | 503 `pass_verification_unavailable` |
-| Its unpaid share (registry)                                                          | 30 (default)                                                         | 503 `pass_verification_unavailable` |
+| Limit                                                                                | Value                                                                | Over it                                |
+| ------------------------------------------------------------------------------------ | -------------------------------------------------------------------- | -------------------------------------- |
+| Owner routes, `GET /passes` and `activate` included                                  | 60 a minute per contract (memory)                                    | 429 `rate_limited`                     |
+| `activate` attempts that reach remote-signaling, `preconsume` included, per contract | 6 per UTC clock hour and 24 per UTC day (registry)                   | 429 `rate_limited`                     |
+| The deployment's day caps (UTC day, registry): one budget for all its contracts      | `activate` 450, `preconsume` 225 (defaults)                          | 503 `pass_verification_unavailable`    |
+| The unpaid shares of those caps (registry)                                           | `activate` 300, `preconsume` 75 (defaults)                           | 503 `pass_verification_unavailable`    |
+| Attempts of unpaid contracts per client address (memory, sliding)                    | 12 an hour; IPv6 counted by its /64, an IPv4-mapped address as IPv4  | 429 `rate_limited`                     |
+| `recover` requests per client address (memory, sliding), every request               | 10 a minute; IPv6 counted by its /64, an IPv4-mapped address as IPv4 | 429 `rate_limited`                     |
+| `recover` requests that reach remote-signaling, per contract                         | 10 per UTC day (registry)                                            | 429 `rate_limited`                     |
+| Owner keys reissued by `recover`, per contract                                       | 3 per UTC day (registry)                                             | 429 `recover_limited`                  |
+| The deployment's `recover` day cap (UTC day, registry)                               | 90 (default)                                                         | 503 `pass_verification_unavailable`    |
+| Its unpaid share (registry)                                                          | 30 (default)                                                         | 503 `pass_verification_unavailable`    |
+| The deployment's re-check day cap (UTC day, registry); no unpaid share               | 450 (default)                                                        | The re-check waits for a later request |
+| Re-checks started by one request                                                     | 2                                                                    | The rest wait for a later request      |
 
 A contract is unpaid when it has no applied production pass: every Trial, an
 operator-granted Basic that never bought, one whose only production pass was
 revoked, and one whose applied passes are all test purchases. The day caps and their
-shares are defaults that a setting scales (described when the feature is complete);
-the per-contract counts are fixed. Refusals of `activate` come in this order: the contract's hour,
+shares are defaults that `CLUB_PASS_CAP_PERCENT` scales (staging's 10 gives
+`activate` 45, `preconsume` 22, re-checks 45, `recover` 9, and unpaid shares 30, 7
+and 3); the per-contract counts are fixed. Refusals of `activate` come in this order: the contract's hour,
 its day, the deployment's day cap, the unpaid share, then the address limiter, which
 is consulted only for an attempt the registry counts allow, so a refused attempt
 spends no address unit. `recover`'s order is given in
 [Owner key recovery with a purchase](#owner-key-recovery-with-a-purchase); its
 sender limiter answers every request first, whatever it names. A counted attempt is
-never returned, whatever the answer, `pending` included. The registry counts survive restarts; the address limiter lives
-in the memory of the directory object (Workers) or the process (Node) and is emptied
-by an eviction or a restart. Its client address is `CF-Connecting-IP` on Workers; on
-Node it is the first `X-Forwarded-For` hop unless `CLUB_TRUST_PROXY=0`, so without a
-proxy that replaces that header a caller chooses its own key.
+never returned, whatever the answer, `pending` included.
+
+**What the per-address limits are worth.** The per-address limiters (the unpaid one,
+`recover`'s and the Trial registration limiter) live in the memory of the directory
+object (Workers) or the process (Node) and are emptied by an eviction or a restart.
+The guarantees are the registry counts (the day caps, the unpaid shares, the
+per-contract hourly and daily counts and `recover`'s per-contract counts), which
+survive both; an address limiter only raises the cost of an attack while it stays in
+memory. Its client address is `CF-Connecting-IP` on Workers (`X-Forwarded-For` only
+with `CLUB_TRUST_PROXY=1`); on Node it is the first `X-Forwarded-For` hop unless
+`CLUB_TRUST_PROXY=0`, so behind a proxy that appends to that header, or with no proxy
+at all, a caller chooses its own key: it can spread attempts over invented addresses
+or spend someone else's allowance.
 
 An attempt is counted in the UTC clock hour and day it arrived in. One that arrives
 in an hour two or more before the latest hour any contract was counted in is answered
@@ -512,13 +569,77 @@ that ran ahead and was set back answers every contract's attempts that would rea
 remote-signaling this way until its clock hour is within one of the latest hour
 counted in.
 
+### Free Trial keys, paid contracts and the daily caps
+
+1. The Trial registration limiter is keyed by the full address: one IPv4 address
+   gets 10 new Trial keys a minute, and a party that controls an IPv6 /64 is not
+   limited by it at all. Like every per-address limiter it lives in memory, and on
+   Node the address is the caller's choice unless a proxy overwrites
+   `X-Forwarded-For` (above).
+2. A forged iOS proof costs remote-signaling nothing (it refuses it before any store
+   read and does not charge it to its budget), but this service counts it before the
+   call. So the deployment's own caps, not the store budget, are what such a party
+   can use up.
+3. What using up the unpaid shares does: first purchases share them (300 `activate`
+   and 75 `preconsume` at 100 %), and when they are used up a first purchase answers
+   503 until 00:00 UTC. An unacknowledged Google Play purchase is refunded by Play
+   after three days, so a party that keeps the unpaid share used up for three UTC days
+   in a row turns first Android purchases of those days into automatic refunds. It
+   takes 13 free Trial contracts at 24 attempts each to use up the `activate` share
+   over a day, 16 for `activate` and `preconsume` together (50 and 63 within a single
+   hour, at 6 each); one IPv4 address mints them in two minutes. The unpaid address
+   limiter allows one address at most 12 × 24 = 288 attempts a day, so a day needs at
+   least two addresses while the object stays in memory; after an eviction or a
+   restart, or on Node with invented addresses, the shares are the only bound.
+4. Owners of unpaid contracts who share one IPv4 address (carrier-grade NAT) share
+   its 12 attempts an hour.
+5. The part of each cap left beyond the unpaid share (150 `activate` and 150
+   `preconsume` units at 100 %) can be used up only by contracts that hold an applied
+   production pass themselves, each bounded by 24 attempts a UTC day. Nothing counts
+   that part separately, so using it up means filling the whole day cap: for
+   `activate`, 7 purchases together with 13 free Trial keys, or 19 purchases alone;
+   for `preconsume`, 7 purchases with 4 Trial keys, or 10 alone; for both, 13
+   purchases with 16 Trial keys, or 29 alone; for `recover` (10 calls a UTC day per
+   contract), 6 purchases with 3 Trial bindings, or 9 alone. While those passes stay
+   applied the same contracts can repeat this every day; a refund removes the paid
+   status only once a re-check or a `preconsume` of the same purchase finds it, and
+   an applied production pass keeps its contract paid after its 12 months too, until
+   it is revoked. These purchases and the free Trial keys are the whole cost.
+
+### What a paying owner can keep
+
+These are accepted limits; nothing here tries to close them.
+
+1. **The time between a refund and the re-check that finds it is kept.** The refund
+   arithmetic cuts at the moment the refund is found, so the days between the refund
+   and its detection are never subtracted. A re-check runs only when a request
+   reaches the contract or its clubs.
+2. **A refund made after a pass's last re-check is never found automatically**; the
+   contract keeps the rest of that pass's 12 months unless the operator acts. The
+   last re-check is the first one answered 90 days or more after applying: at day 90
+   on a contract in use, and at the next request, however late, on a contract nobody
+   reached around then. That late re-check finds a refund whenever it was made.
+3. **Buying, refunding and buying again keeps the detection delay on every cycle.**
+   With the refund made at once: about 3 days for an acknowledged Android or an iOS
+   pass (found at the first re-check), about 3 days 6 hours for an Android pass the
+   app never acknowledges (Play returns the payment by itself). A refund made just
+   after a later re-check is found up to 14 days later (3 days after day 87). Each
+   cycle needs a store payment; the per-contract limits do not bound it.
+4. **A test pass counts as applied**: it extends the contract by 12 months like a
+   production pass until a re-check finds it refunded (a license tester's
+   unacknowledged purchase is refunded by Play and found at 3 days 6 hours) or the
+   operator revokes it with `POST /admin/passes/:id/revoke`. It does not make the
+   contract paid for the limits above. Test purchases are made by App Review and by
+   the people the publisher lets in: TestFlight testers, Play license testers and the
+   publisher's own sandbox accounts.
+
 ### The refund rule
 
-In this version a refund is found only when that purchase is sent again to
-`POST /passes/activate` (normally the app's `preconsume` send on Android) or to
-`POST /passes/recover`. There are
-no re-checks yet and no route that revokes a production pass, so a refund made in a
-store console, or one Apple reports, changes nothing here until then.
+A refund is found by a re-check (see [Refund re-checks](#refund-re-checks)), or
+earlier when that purchase is sent again to `POST /passes/activate` (normally the
+app's `preconsume` send on Android) or to `POST /passes/recover`. A test pass can
+also be revoked by the operator. A refund made in a store console, or one Apple
+reports, changes nothing here until one of these finds it.
 
 When remote-signaling reports a refund of a pass applied to a live contract, the
 pass is revoked and its sealed reference cleared. Whether time is taken back depends
@@ -548,23 +669,87 @@ much is left. No operator route lists one contract's passes: take `ownerId` from
 answer or, on Node, from `managed_passes` in the registry (rows with that
 `owner_id`, `state = 'applied'` and `applied_at` set).
 
+### Refund re-checks
+
+Each applied pass is asked about again, through remote-signaling's look-up of the
+stored reference, at fixed points after it was applied: 3, 17, 31, 45, 59, 73, 87
+and 90 days. The first point of an Android pass the store did not report
+acknowledged is 3 days 6 hours, after Play's automatic refund. The points are fixed
+from the time of applying, so a contract nobody reached for weeks does one re-check
+at its next request, not a burst; an overdue re-check is done late, never dropped.
+The first re-check answered 90 days or more after applying is the last: after it a
+pass is not asked about again.
+
+Nothing runs on a schedule. A due pass is re-checked only when a request reaches its
+contract or its clubs: `GET /owner`, `POST /trial` with an existing key,
+`POST /clubs`, `POST /clubs/:id/connect`, `GET /passes`, `POST /passes/activate`,
+and every request forwarded to one of the contract's clubs (before the club's own
+checks, so a request the club refuses still counts). `recover`, the operator routes
+and the directory do not start one. A request reads the due passes without a write
+transaction; when one is due it takes, in one transaction and at most 2 per
+request, a unit of the deployment's re-check day cap (450 by default, no unpaid
+share) and a one-hour lease on the pass. The re-check starts with the request, and
+the answer does not wait for it; the times it records are the request's arrival
+time. A re-check never delays or fails its request: when picking due passes fails,
+the request is answered as usual and the line `pass recheck scheduling failed` is
+logged.
+
+When remote-signaling answers, the pass is read again, and nothing is written unless
+it is still applied to the same contract. A result is written only by the re-check
+that still holds the pass's lease, except a refund, which always applies. Then:
+
+| remote-signaling answers                                                            | Effect                                                                                |
+| ----------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------- |
+| Purchased                                                                           | Verified now; acknowledgement recorded; failures reset; the next point                |
+| Refunded                                                                            | The refund rule above: revoked, with the unexpired part subtracted or `refund_review` |
+| Not found                                                                           | Mark `store_not_found`; not asked again; not a refund                                 |
+| Invalid                                                                             | Mark `store_invalid`; not asked again                                                 |
+| Another product, its budget used up, or one of its configuration refusals           | Asked again a day later, not a failure; one of the fixed log lines above              |
+| Pending, unavailable, a timeout, a malformed answer, or a reference that won't open | One failure; asked again a day later                                                  |
+
+At the 7th failure in a row the pass gets the mark `recheck_gave_up` and is not asked
+again. A re-check that throws is logged as `pass recheck failed` and counted as a
+failure while the pass still carries its lease. On Workers a re-check runs under
+`waitUntil`; one that is cut off leaves its lease, and a request after the lease
+expires picks the pass again. On Node the server waits for running re-checks before
+it closes the database, for at most the five seconds its shutdown allows; one cut
+off there keeps its lease until it expires, as on Workers. Ended sales do not stop
+re-checks, and existing test passes are re-checked on a deployment that refuses new
+test purchases.
+
+What to do about each mark:
+
+- `recheck_gave_up`: remote-signaling could not answer for this pass seven times in a
+  row (or its stored reference no longer opens). Check the configuration and
+  remote-signaling, then look the purchase up in the store console. Nothing restarts
+  re-checks for that pass; a refund is settled by hand as a `refund_review` is.
+- `store_not_found`: remote-signaling reports the store does not know the purchase.
+  Look it up in the store console; settle a refund as a `refund_review`.
+- `store_invalid`: the store, through remote-signaling, reports the purchase invalid.
+  Look it up in Google Play Console or with Apple's tools; settle a refund as a
+  `refund_review`.
+
 ### Operator routes
 
 All need `Authorization: Bearer <CLUB_MANAGED_ADMIN_KEY>` (401 `unauthorized`
 otherwise).
 
-| Method and path                                    | Input                               | Result                                                                                                             |
-| -------------------------------------------------- | ----------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
-| `GET /admin/passes/:id`                            | —                                   | `{pass, marks: [{kind, createdAt}]}`, the pass's own marks oldest first; 404 `not_found` for an unknown id         |
-| `GET /admin/passes?filter=test\|marked&after=<id>` | —                                   | `{passes, nextCursor}`, 50 a page by id; `nextCursor` is the page's last id when another page follows, else `null` |
-| `POST /admin/passes/lookup`                        | Exactly one store reference (below) | `{passes}`, empty when nothing matches                                                                             |
-| `PATCH /admin/owners/:id`                          | `{plan?, validUntil, force?}`       | As before, with the `force` rule below                                                                             |
+| Method and path                                    | Input                               | Result                                                                                                                                        |
+| -------------------------------------------------- | ----------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------- |
+| `GET /admin/passes/:id`                            | —                                   | `{pass, marks: [{kind, createdAt}]}`, the pass's own marks oldest first; 404 `not_found` for an unknown id                                    |
+| `GET /admin/passes?filter=test\|marked&after=<id>` | —                                   | `{passes, nextCursor}`, 50 a page by id; `nextCursor` is the page's last id when another page follows, else `null`                            |
+| `POST /admin/passes/lookup`                        | Exactly one store reference (below) | `{passes}`, empty when nothing matches                                                                                                        |
+| `POST /admin/passes/:id/revoke`                    | — (any body is ignored)             | Test purchases only: `{pass}` after the refund rule; again the same answer; 403 `forbidden` for production; 404 `not_found` for an unknown id |
+| `PATCH /admin/owners/:id`                          | `{plan?, validUntil, force?}`       | As before, with the `force` rule below                                                                                                        |
 
 `filter` is required: `test` lists test purchases, `marked` passes with at least one
 mark. Any other value, or a cursor that is not a pass id, is 400 `invalid_request`.
 A path whose id is not 32 lower-case hex characters is not a route (404
-`not_found`). The two `GET` routes answer whether or not the pass settings are
-present, because rows outlive the configuration. `lookup` needs the
+`not_found`). The two `GET` routes and `revoke` answer whether or not the pass
+settings are present, because rows outlive the configuration. `revoke` applies the
+refund rule to a test pass as a found refund would (time subtracted and later passes
+moved, or `refund_review`); a pass already revoked is answered as it is. A production
+pass is revoked only by a refund that remote-signaling reports. `lookup` needs the
 complete pass configuration and answers 404 `passes_disabled` without it. Its body
 is exactly one of `{platform: "android", orderId}` (the Google Play order id as the
 store prints it), `{platform: "android", purchaseToken}` or
@@ -577,8 +762,8 @@ The operator's pass is
 `{id, ownerId, platform, environment, productId, state, purchasedAt, appliedAt, startsAt, endsAt, acknowledged, verifiedAt, nextCheck, checkFailures}`,
 never the sealed reference or the order key; `ownerId` is `null` for a purchase
 refunded before it was applied and for a deleted contract's rows.
-`GET /admin/passes/:id` carries the pass id (a hash, not a store reference) in its
-path, so the Node request log prints it.
+`GET /admin/passes/:id` and `POST /admin/passes/:id/revoke` carry the pass id (a
+hash, not a store reference) in their path, so the Node request log prints it.
 
 **`force`.** `force` must be absent or a boolean on every deployment (400
 `invalid_request` otherwise). Lowering the expiry of a contract that has at least
@@ -596,10 +781,11 @@ registry and cannot be read through the API.
 | `transaction_differs` | Pass     | An iOS proof of an applied pass carries another transaction id than the one stored        |
 | `refund_review`       | Pass     | A refund was found while the contract's ledger was not consistent; nothing was subtracted |
 | `force_lowered`       | Contract | `PATCH … force: true` lowered the expiry of a contract with an applied pass               |
+| `recheck_gave_up`     | Pass     | The 7th re-check failure in a row                                                         |
+| `store_not_found`     | Pass     | A re-check was answered that the store does not know the purchase                         |
+| `store_invalid`       | Pass     | A re-check was answered that the purchase is invalid                                      |
 
-The registry also has room for three re-check marks (`recheck_gave_up`,
-`store_not_found`, `store_invalid`) that nothing in this version writes. Marks are
-history; no route clears them.
+Marks are history; no route clears them.
 
 ### What the ledger keeps
 
@@ -607,7 +793,8 @@ Per purchase: its id (a hash of platform, environment, app, product and the stor
 reference — the Apple original transaction id or the Play purchase token), the
 contract, platform, test or production, product, the store's purchase time, when it
 was applied, its interval, whether the store reports it acknowledged, its state, when
-the last verified answer was acted on, re-check bookkeeping (nothing acts on it yet),
+the last verified answer was acted on, re-check bookkeeping (the next re-check and
+the failures in a row),
 the store reference sealed with AES-GCM (the applied proof's Apple transaction id or
 the Play token), and, when remote-signaling returned a Google order id, a keyed hash
 of it. Per contract: the binding value. Counters: bucket, contract id or call kind,
@@ -680,21 +867,26 @@ Trial bootstrap/idempotency, quota races, upgrades with preserved records and ke
 admission, private discovery, cross-club credential isolation, 49/50-member benefit
 transitions, expiry, the floor after Basic expiry and the stopped membership mark,
 reconnect, credential rotation and deletion propagation, and the pass ledger,
-activation, owner key recovery and the operator's `force` against a stubbed
-remote-signaling. Store-level
+activation, owner key recovery, the operator's `force` and test-pass revoke, and
+refund re-checks (their triggers, points, lease, day cap and every answer) against a
+stubbed remote-signaling. Store-level
 crash and concurrency tests run on Node, as do the pass ledger's own tests: the
 transaction blocks and their rollback, the refund rule's worked examples and the
 whole-contract deletion statements, and the recovery's reissue block and its
 re-key loop (a club that fails midway, a rotation that wins meanwhile, a request held
-across 00:00 UTC). remote-signaling's reading of the stopped mark is
+across 00:00 UTC), and re-checks whose blocks or deferral fail, that race an
+`activate` of the same refund, and the Node server waiting for them before it closes.
+On Workers the tests wait for a re-check by polling, since `waitUntil` gives them
+nothing to wait on. remote-signaling's reading of the stopped mark is
 tested only on its side, against a stubbed club; the two services have not been run
-together, neither for that mark nor for the pass, and no real store has answered the
-pass code. On Workers no test observes the `force_lowered` mark or the rollback of a
+together, neither for that mark nor for the pass, no real store has answered the
+pass code, and the service binding has not been called from a deployed Worker. On Workers no test observes the `force_lowered` mark or the rollback of a
 forced lowering's block (those registry-level tests run on Node), and no test covers
 the Workers transaction wrapper's refusal of asynchronous or nested blocks.
 `pnpm typecheck`, `pnpm lint` and
 `pnpm format:check` cover the source. `pnpm build:worker` and `pnpm build:staging`
-are dry runs and do not deploy. CI performs both Worker builds.
+are dry runs and do not deploy; they print the `PASS_VERIFIER` binding and the pass
+variables of each file. CI performs both Worker builds.
 
 No production deployment, secret configuration, customer entitlement or charge is
 created by this change. Keep managed UI opt-in until the matching server is ready.

@@ -26,6 +26,7 @@ export async function startNodeServer(overrides: Partial<ServerOptions>): Promis
   let server: Server | null = null;
   let url = '';
   let closeApp = (): void => {};
+  let settleApp = (): Promise<void> => Promise.resolve();
 
   const listen = async (): Promise<void> => {
     const config: Config = {
@@ -66,6 +67,7 @@ export async function startNodeServer(overrides: Partial<ServerOptions>): Promis
       limits: options.limits,
     });
     closeApp = app.close;
+    settleApp = app.settle;
     server = createServer(app.handle);
     await new Promise<void>((resolve) => server!.listen(0, '127.0.0.1', resolve));
     const address = server.address();
@@ -81,6 +83,8 @@ export async function startNodeServer(overrides: Partial<ServerOptions>): Promis
         closing.close((error) => (error ? reject(error) : resolve())),
       );
     }
+    // As the server's shutdown does: no re-check writes to a registry that is already closed.
+    await settleApp();
     closeApp();
     db?.close();
     db = null;
@@ -94,6 +98,7 @@ export async function startNodeServer(overrides: Partial<ServerOptions>): Promis
     },
     clock,
     api: apiCaller(() => url),
+    settle: () => settleApp(),
     async reopen(next = {}) {
       await stop();
       options = { ...options, ...next };

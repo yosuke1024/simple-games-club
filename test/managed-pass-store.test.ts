@@ -33,11 +33,14 @@ import {
 } from '../src/managed/passLedger.js';
 import {
   applyBody,
+  leaseRechecks,
   lightPathBody,
+  onRecheckError,
   recoverBody,
   revokeBody,
   takeActivateCounters,
   takeRecoverCounters,
+  type Defer,
   type PassBlockDeps,
 } from '../src/managed/passRoutes.js';
 import type { PassAnswer, PassFetch } from '../src/managed/passVerifier.js';
@@ -48,9 +51,19 @@ import {
   MANAGED_SECRET,
   PASS_SEALING_SECRET,
   passVars,
+  startServer,
   type Reply,
 } from './helpers.js';
-import { appleProof, ok, startPassStub, type AnswerFields, type PassStub } from './passStub.js';
+import {
+  appleProof,
+  lookupOk,
+  ok,
+  startPassStub,
+  type AnswerFields,
+  type PassStub,
+  type StubAnswer,
+  type StubCall,
+} from './passStub.js';
 
 // Every proof, token and id below is fabricated; none was ever a real purchase.
 const SECRET = 'managed-pass-store-test-secret-0123456789';
@@ -3306,5 +3319,851 @@ describe('the managed API built without a ledger, recovery', () => {
     });
     expect(response.status).toBe(404);
     expect(JSON.parse(response.body ?? '{}').error.code).toBe('not_found');
+  });
+});
+
+// ---------------------------------------------------------------------------------------------
+// Refund re-checks on a registry file
+// ---------------------------------------------------------------------------------------------
+
+/**
+ * The managed API with a registry driver a test can watch and break, and a `defer` that keeps
+ * every started task, so a test can wait for it and see whether its promise ever rejected.
+ */
+interface RecheckRig {
+  stub: PassStub;
+  driver: SqlDriver;
+  deps: PassBlockDeps;
+  now: Date;
+  /** Every statement the routes and tasks sent, in order. */
+  statements: string[];
+  /** While set, a `run` / a `get` or `all` it matches throws. */
+  failRuns: RegExp | null;
+  failReads: RegExp | null;
+  deferThrows: boolean;
+  /** The verifier transport the API uses; a test may replace it. */
+  verifier: PassFetch;
+  tasks: Promise<void>[];
+  rejected: number;
+  /** The same registry under settings with `omit` left unset (a deployment before its secrets). */
+  configure(omit: readonly string[]): void;
+  call(
+    method: string,
+    path: string,
+    init?: { token?: string; body?: unknown },
+  ): Promise<{ status: number; json: Reply['json'] }>;
+  settle(): Promise<void>;
+}
+
+async function recheckRig(options: { defer: boolean } = { defer: true }): Promise<RecheckRig> {
+  const stub = await startPassStub();
+  const { db } = open();
+  const managed = { secret: MANAGED_SECRET, adminKey: MANAGED_ADMIN_KEY, corsOrigins: [] };
+  // What the driver and `defer` consult, there before the store and ledger first use the driver.
+  const self: Pick<
+    RecheckRig,
+    'statements' | 'failRuns' | 'failReads' | 'deferThrows' | 'verifier' | 'tasks' | 'rejected'
+  > = {
+    statements: [],
+    failRuns: null,
+    failReads: null,
+    deferThrows: false,
+    verifier: (url, init) => globalThis.fetch(url, init),
+    tasks: [],
+    rejected: 0,
+  };
+  const driver: SqlDriver = {
+    exec: (script) => {
+      self.statements.push(script);
+      db.driver.exec(script);
+    },
+    run: (sql, ...params) => {
+      self.statements.push(sql);
+      if (self.failRuns?.test(sql)) throw new Error('write failed');
+      db.driver.run(sql, ...params);
+    },
+    get: (sql, ...params) => {
+      self.statements.push(sql);
+      if (self.failReads?.test(sql)) throw new Error('read failed');
+      return db.driver.get(sql, ...params);
+    },
+    all: (sql, ...params) => {
+      self.statements.push(sql);
+      if (self.failReads?.test(sql)) throw new Error('read failed');
+      return db.driver.all(sql, ...params);
+    },
+  };
+  const store = new ManagedStore(driver);
+  const ledger = new PassLedger(driver, nodeAtomic(driver));
+  const settingsWithout = (omit: readonly string[]) =>
+    passSettingsFrom(
+      { ...passVars({ stub, omit }), CLUB_PASS_VERIFICATION_URL: stub.url },
+      managed,
+      false,
+    );
+  const defer: Defer = (task) => {
+    if (self.deferThrows) throw new Error('defer failed');
+    const promise = task();
+    self.tasks.push(promise);
+    promise.then(
+      () => undefined,
+      () => {
+        self.rejected += 1;
+      },
+    );
+  };
+  const unreachable = (): never => {
+    throw new Error('no tenant in these tests');
+  };
+  const apiWith = (settings: PassSettings) =>
+    createManagedApi({
+      store,
+      config: managed,
+      passes: { ledger, settings, verifier: (url, init) => self.verifier(url, init) },
+      transport: {
+        initialize: async () => unreachable(),
+        connect: async () => unreachable(),
+        describe: async () => unreachable(),
+        rekeyOwner: async () => unreachable(),
+        authorizeOwner: async () => unreachable(),
+        admits: async () => unreachable(),
+        request: async () => unreachable(),
+      },
+      ...(options.defer ? { defer } : {}),
+    });
+  let api = apiWith(settingsWithout([]));
+  const rig: RecheckRig = Object.assign(self, {
+    stub,
+    driver,
+    deps: { store, ledger },
+    now: new Date('2026-09-09T09:00:00.000Z'),
+    configure(omit: readonly string[]) {
+      api = apiWith(settingsWithout(omit));
+    },
+    async call(
+      method: string,
+      path: string,
+      init: { token?: string; body?: unknown } = {},
+    ): Promise<{ status: number; json: Reply['json'] }> {
+      const bytes =
+        init.body === undefined
+          ? new Uint8Array(0)
+          : new TextEncoder().encode(JSON.stringify(init.body));
+      const headers: Record<string, string> = {};
+      if (init.token !== undefined) headers.authorization = `Bearer ${init.token}`;
+      const response = await api.handle({
+        method,
+        url: new URL(`http://club.test/api/v1/managed${path}`),
+        header: (name) => headers[name],
+        body: {
+          contentLength: String(bytes.byteLength),
+          contentType: init.body === undefined ? undefined : 'application/json',
+          async *chunks() {
+            if (bytes.byteLength > 0) yield bytes;
+          },
+        },
+        clientIp: '192.0.2.1',
+        origin: 'http://club.test',
+        now: new Date(rig.now),
+      });
+      return {
+        status: response.status,
+        json: response.body === null ? {} : (JSON.parse(response.body) as Reply['json']),
+      };
+    },
+    async settle() {
+      while (rig.tasks.length > 0) await Promise.allSettled(rig.tasks.splice(0));
+    },
+  });
+  return rig;
+}
+
+describe('refund re-checks on a registry file', () => {
+  const APPLIED = '2026-09-09T09:00:00.000Z';
+  const day = (n: number, extraMs = 0): Date =>
+    new Date(Date.parse(APPLIED) + n * 86_400_000 + extraMs);
+  let rig: RecheckRig;
+  let serial = 0;
+  const unhandled: unknown[] = [];
+  const onUnhandled = (reason: unknown): void => {
+    unhandled.push(reason);
+  };
+
+  beforeEach(() => {
+    unhandled.length = 0;
+    process.on('unhandledRejection', onUnhandled);
+  });
+  afterEach(async () => {
+    process.off('unhandledRejection', onUnhandled);
+    if (rig !== undefined) {
+      rig.stub.release();
+      await rig.settle();
+      await rig.stub.close();
+      expect(rig.stub.problems).toEqual([]);
+      expect(rig.rejected).toBe(0);
+    }
+    expect(unhandled).toEqual([]);
+  });
+
+  /** A contract holding one applied Android pass, bought at `APPLIED`. */
+  async function contractWithPass(
+    token = TOKEN,
+  ): Promise<{ owner: { id: string; token: string }; id: string }> {
+    serial += 1;
+    rig.now = new Date(APPLIED);
+    const created = await rig.call('POST', '/admin/owners', {
+      token: MANAGED_ADMIN_KEY,
+      body: { reference: `recheck_store_${serial}`, plan: 'trial', validUntil: null },
+    });
+    expect(created.status).toBe(201);
+    const owner = { id: String(created.json.owner.id), token: String(created.json.ownerToken) };
+    const binding = String((await rig.call('GET', '/passes', { token: owner.token })).json.binding);
+    rig.stub.respond((call) => ok(call, { binding, acknowledged: true }));
+    const applied = await rig.call('POST', '/passes/activate', {
+      token: owner.token,
+      body: { platform: 'android', purchaseToken: token },
+    });
+    expect(applied.json.result).toBe('applied');
+    const id = candidateId('android', 'production', PRODUCT, token);
+    expect(rig.deps.ledger.pass(id)?.nextCheck).toBe(day(3).toISOString());
+    return { owner, id };
+  }
+
+  const recheckUnits = () =>
+    counters(rig.driver).filter((row) => row.bucket === 'day' && row.subject === 'recheck');
+  const lookupCalls = () => rig.stub.calls.filter((call) => call.kind === 'recheck');
+  const lines = () => (console.error as unknown as { mock: { calls: unknown[][] } }).mock.calls;
+
+  it('opens no transaction for a request with nothing due', async () => {
+    rig = await recheckRig();
+    const { owner } = await contractWithPass();
+    rig.statements.length = 0;
+    rig.now = day(3, -1);
+    expect((await rig.call('GET', '/owner', { token: owner.token })).status).toBe(200);
+    expect(rig.statements.some((sql) => /BEGIN/.test(sql))).toBe(false);
+    // The same request once a pass is due opens the lease block.
+    rig.now = day(3);
+    expect((await rig.call('GET', '/owner', { token: owner.token })).status).toBe(200);
+    expect(rig.statements.filter((sql) => /BEGIN IMMEDIATE/.test(sql))).toHaveLength(1);
+    await rig.settle();
+    expect(lookupCalls()).toHaveLength(1);
+  });
+
+  it('reads and writes nothing for re-checks where the API was given no defer', async () => {
+    rig = await recheckRig({ defer: false });
+    const { owner, id } = await contractWithPass();
+    rig.statements.length = 0;
+    rig.now = day(3);
+    expect((await rig.call('GET', '/owner', { token: owner.token })).status).toBe(200);
+    expect(rig.statements.some((sql) => /next_check <=|BEGIN/.test(sql))).toBe(false);
+    expect(rig.deps.ledger.pass(id)?.nextCheck).toBe(day(3).toISOString());
+    expect(recheckUnits()).toEqual([]);
+    expect(rig.stub.calls).toHaveLength(1);
+  });
+
+  it('answers the triggering request as if nothing were due when the due read throws', async () => {
+    rig = await recheckRig();
+    const { owner, id } = await contractWithPass();
+    rig.now = day(3);
+    rig.failReads = /next_check <=/;
+    const failed = await rig.call('GET', '/owner', { token: owner.token });
+    rig.failReads = null;
+    expect(failed.status).toBe(200);
+    expect(lines()).toEqual([['pass recheck scheduling failed']]);
+    expect(rig.tasks).toHaveLength(0);
+    expect(rig.deps.ledger.pass(id)?.nextCheck).toBe(day(3).toISOString());
+    expect(recheckUnits()).toEqual([]);
+    // The same answer the request gets once the read works (the re-check then starts).
+    expect(await rig.call('GET', '/owner', { token: owner.token })).toEqual(failed);
+  });
+
+  it('rolls the lease and its unit back when the lease block throws, and answers as usual', async () => {
+    rig = await recheckRig();
+    const { owner, id } = await contractWithPass();
+    rig.now = day(3);
+    rig.failRuns = /SET next_check = \? WHERE id/;
+    const reply = await rig.call('GET', '/passes', { token: owner.token });
+    rig.failRuns = null;
+    expect(reply.status).toBe(200);
+    expect(reply.json.passes).toHaveLength(1);
+    expect(lines()).toEqual([['pass recheck scheduling failed']]);
+    expect(rig.tasks).toHaveLength(0);
+    expect(rig.deps.ledger.pass(id)?.nextCheck).toBe(day(3).toISOString());
+    expect(recheckUnits()).toEqual([]);
+    expect(lookupCalls()).toEqual([]);
+  });
+
+  it('logs once and answers as usual when defer itself throws; the lease then stands', async () => {
+    rig = await recheckRig();
+    const { owner, id } = await contractWithPass();
+    rig.now = day(3);
+    rig.deferThrows = true;
+    expect((await rig.call('GET', '/owner', { token: owner.token })).status).toBe(200);
+    expect(lines()).toEqual([['pass recheck scheduling failed']]);
+    expect(rig.tasks).toHaveLength(0);
+    // Committed before defer was asked: picked again by a request after its hour.
+    expect(rig.deps.ledger.pass(id)?.nextCheck).toBe(day(3, 3_600_000).toISOString());
+    expect(lookupCalls()).toEqual([]);
+  });
+
+  it('leases nothing, counts nothing and asks nothing when the recheck count is overtaken', async () => {
+    rig = await recheckRig();
+    const { owner, id } = await contractWithPass();
+    rig.now = day(3);
+    // Another kind's count in the shared day bucket, two UTC days after the request's own.
+    rig.driver.run(
+      `INSERT INTO managed_pass_counters (bucket, subject, period, count) VALUES ('day', 'activate', '2026-09-14', 1)`,
+    );
+    expect((await rig.call('GET', '/owner', { token: owner.token })).status).toBe(200);
+    expect(rig.tasks).toHaveLength(0);
+    expect(rig.deps.ledger.pass(id)?.nextCheck).toBe(day(3).toISOString());
+    expect(recheckUnits()).toEqual([]);
+    expect(lookupCalls()).toEqual([]);
+    expect(lines()).toEqual([]);
+  });
+
+  it('writes nothing when the row was revoked while the task waited on the service', async () => {
+    rig = await recheckRig();
+    const { owner, id } = await contractWithPass();
+    rig.stub.hold();
+    rig.now = day(3);
+    await rig.call('GET', '/owner', { token: owner.token });
+    await rig.stub.waitForCalls(2);
+    const revokedAt = day(3, 1000);
+    rig.deps.ledger.atomic(() => revokeBody(rig.deps, id, null, revokedAt));
+    const before = rig.deps.ledger.pass(id);
+    rig.stub.release();
+    await rig.settle();
+    expect(rig.deps.ledger.pass(id)).toEqual(before);
+    expect(before).toMatchObject({
+      state: 'revoked',
+      verifiedAt: revokedAt.toISOString(),
+      nextCheck: null,
+      checkFailures: 0,
+    });
+  });
+
+  it('counts a result block that throws every time through the failure block, up to the mark', async () => {
+    rig = await recheckRig();
+    const { owner, id } = await contractWithPass();
+    // The success write fails; the failure block's own update does not.
+    rig.failRuns = /check_failures = 0/;
+    for (let n = 1; n <= 7; n += 1) {
+      rig.now = day(2 + n);
+      expect((await rig.call('GET', '/owner', { token: owner.token })).status).toBe(200);
+      await rig.settle();
+      expect(lines()).toHaveLength(n);
+      const row = rig.deps.ledger.pass(id);
+      expect([n, row?.checkFailures, row?.nextCheck, row?.verifiedAt]).toEqual([
+        n,
+        n,
+        n < 7 ? day(3 + n).toISOString() : null,
+        APPLIED,
+      ]);
+    }
+    expect(lines().every((line) => line.length === 1 && line[0] === 'pass recheck failed')).toBe(
+      true,
+    );
+    expect(rig.deps.ledger.marksOfPass(id).map((mark) => mark.kind)).toEqual(['recheck_gave_up']);
+    expect(lookupCalls()).toHaveLength(7);
+  });
+
+  it('writes nothing for a task whose lease another request has taken over', async () => {
+    rig = await recheckRig();
+    const { owner, id } = await contractWithPass();
+    // The success write fails: the task still holding the lease ends in its failure block.
+    rig.failRuns = /check_failures = 0/;
+    rig.stub.hold();
+    rig.now = day(3);
+    await rig.call('GET', '/owner', { token: owner.token });
+    await rig.stub.waitForCalls(2);
+    const stale = rig.deps.ledger.pass(id)!;
+    // The first lease runs out while its task still waits; a later request leases the row again.
+    rig.now = day(3, 3_600_000);
+    await rig.call('GET', '/owner', { token: owner.token });
+    await rig.stub.waitForCalls(3);
+    expect(rig.deps.ledger.pass(id)?.nextCheck).toBe(day(3, 7_200_000).toISOString());
+    rig.stub.release();
+    await rig.settle();
+    // Only the task holding the current lease wrote, and so only it reached its failure block.
+    expect(lines()).toEqual([['pass recheck failed']]);
+    const counted = { checkFailures: 1, nextCheck: day(4, 3_600_000).toISOString() };
+    expect(rig.deps.ledger.pass(id)).toMatchObject(counted);
+    // A failure of the superseded task counts nothing either.
+    onRecheckError(rig.deps, stale, day(3))();
+    expect(lines()).toHaveLength(2);
+    expect(rig.deps.ledger.pass(id)).toMatchObject(counted);
+  });
+
+  describe('a superseded task’s answer', () => {
+    /**
+     * Two tasks for one row: the first request's lease runs out while its lookup waits, a later
+     * request leases the row again. Each lookup waits for its own gate, so the test chooses the
+     * order: `answers[0]` is the older task's, `answers[1]` the newer's.
+     */
+    async function twoTasks(
+      answers: [(call: StubCall) => StubAnswer, (call: StubCall) => StubAnswer],
+    ) {
+      const { owner, id } = await contractWithPass();
+      const gates = [0, 1].map(() => {
+        let open = (): void => {};
+        const opened = new Promise<void>((resolve) => (open = resolve));
+        return { open, opened };
+      });
+      let lookups = 0;
+      rig.stub.respondLookup(async (call): Promise<StubAnswer> => {
+        const n = lookups;
+        lookups += 1;
+        await gates[n]!.opened;
+        return answers[n]!(call);
+      });
+      rig.now = day(3);
+      await rig.call('GET', '/owner', { token: owner.token });
+      await rig.stub.waitForCalls(2);
+      rig.now = day(3, 3_600_000);
+      await rig.call('GET', '/owner', { token: owner.token });
+      await rig.stub.waitForCalls(3);
+      const [older, newer] = rig.tasks.splice(0);
+      gates[1]!.open();
+      await newer;
+      const afterNewer = rig.deps.ledger.pass(id);
+      gates[0]!.open();
+      await older;
+      return { owner, id, afterNewer };
+    }
+    const purchased = (call: StubCall): StubAnswer => lookupOk(call, rig.stub.store);
+
+    it('purchased, after the newer found it not found: the newer’s mark and end stand', async () => {
+      rig = await recheckRig();
+      const { id, afterNewer } = await twoTasks([
+        purchased,
+        () => ({ status: 404, body: { error: 'purchase-not-found' } }),
+      ]);
+      expect(afterNewer).toMatchObject({ nextCheck: null, verifiedAt: APPLIED, checkFailures: 0 });
+      expect(rig.deps.ledger.pass(id)).toEqual(afterNewer);
+      expect(rig.deps.ledger.marksOfPass(id).map((mark) => mark.kind)).toEqual(['store_not_found']);
+    });
+
+    it('refunded, after the newer verified it: revoked once, the expiry taken once', async () => {
+      rig = await recheckRig();
+      const { owner, id, afterNewer } = await twoTasks([
+        (call) => lookupOk(call, rig.stub.store, { state: 'refunded' }),
+        purchased,
+      ]);
+      expect(afterNewer).toMatchObject({
+        state: 'applied',
+        verifiedAt: day(3, 3_600_000).toISOString(),
+        nextCheck: day(17).toISOString(),
+      });
+      // A refund does not un-happen: it applies whoever holds the lease, at its request's time.
+      expect(rig.deps.ledger.pass(id)).toMatchObject({
+        state: 'revoked',
+        verifiedAt: day(3).toISOString(),
+        nextCheck: null,
+      });
+      expect(rig.deps.store.owner(owner.id)?.validUntil).toBe(day(3).toISOString());
+      expect(rig.deps.ledger.marksOfPass(id)).toEqual([]);
+    });
+
+    const stale: Array<[string, (call: StubCall) => StubAnswer]> = [
+      ['unavailable (a failure)', () => ({ status: 503, body: { error: 'purchase-unavailable' } })],
+      ['a dropped connection (a failure)', () => 'drop'],
+      [
+        'a configuration refusal (a day later)',
+        () => ({ status: 401, body: { error: 'credential' } }),
+      ],
+      ['invalid (a mark)', () => ({ status: 400, body: { error: 'purchase-invalid' } })],
+    ];
+    for (const [name, answer] of stale) {
+      it(`${name}, after the newer verified it: nothing written`, async () => {
+        rig = await recheckRig();
+        const { id, afterNewer } = await twoTasks([answer, purchased]);
+        expect(afterNewer).toMatchObject({
+          verifiedAt: day(3, 3_600_000).toISOString(),
+          nextCheck: day(17).toISOString(),
+          checkFailures: 0,
+        });
+        expect(rig.deps.ledger.pass(id)).toEqual(afterNewer);
+        expect(rig.deps.ledger.marksOfPass(id)).toEqual([]);
+      });
+    }
+  });
+
+  it('keeps the lease when the failure block throws too, and the task still resolves', async () => {
+    rig = await recheckRig();
+    const { owner, id } = await contractWithPass();
+    rig.failRuns = /check_failures/;
+    rig.now = day(3);
+    await rig.call('GET', '/owner', { token: owner.token });
+    const tasks = [...rig.tasks];
+    await rig.settle();
+    for (const task of tasks) await expect(task).resolves.toBeUndefined();
+    expect(lines()).toEqual([['pass recheck failed']]);
+    expect(rig.deps.ledger.pass(id)).toMatchObject({
+      nextCheck: day(3, 3_600_000).toISOString(),
+      checkFailures: 0,
+    });
+    // After the lease the row is picked again.
+    rig.failRuns = null;
+    rig.now = day(3, 3_600_000);
+    await rig.call('GET', '/owner', { token: owner.token });
+    await rig.settle();
+    expect(rig.deps.ledger.pass(id)?.nextCheck).toBe(day(17).toISOString());
+  });
+
+  it('counts a verifier transport that throws as one failure, printing nothing', async () => {
+    rig = await recheckRig();
+    const { owner, id } = await contractWithPass();
+    rig.verifier = () => {
+      throw new Error(`transport failed for ${TOKEN}`);
+    };
+    rig.now = day(3);
+    await rig.call('GET', '/owner', { token: owner.token });
+    const tasks = [...rig.tasks];
+    await rig.settle();
+    for (const task of tasks) await expect(task).resolves.toBeUndefined();
+    expect(rig.deps.ledger.pass(id)).toMatchObject({
+      checkFailures: 1,
+      nextCheck: day(4).toISOString(),
+    });
+    expect(lines()).toEqual([]);
+  });
+
+  it('counts a stored reference that does not open as a failure, without asking', async () => {
+    rig = await recheckRig();
+    const { owner, id } = await contractWithPass();
+    rig.driver.run(
+      `UPDATE managed_passes SET reference_sealed = 'not-a.sealed-value' WHERE id = ?`,
+      id,
+    );
+    rig.now = day(3);
+    await rig.call('GET', '/owner', { token: owner.token });
+    await rig.settle();
+    expect(lookupCalls()).toEqual([]);
+    expect(rig.deps.ledger.pass(id)).toMatchObject({
+      checkFailures: 1,
+      nextCheck: day(4).toISOString(),
+    });
+    expect(lines()).toEqual([['pass reference could not be opened']]);
+  });
+
+  it('answers as usual when the due read and then the log line both throw', async () => {
+    rig = await recheckRig();
+    const { owner, id } = await contractWithPass();
+    rig.now = day(3);
+    rig.failReads = /next_check <=/;
+    vi.mocked(console.error).mockImplementationOnce(() => {
+      throw new Error('console failed');
+    });
+    const reply = await rig.call('GET', '/owner', { token: owner.token });
+    rig.failReads = null;
+    expect(reply.status).toBe(200);
+    expect(rig.tasks).toHaveLength(0);
+    expect(rig.deps.ledger.pass(id)?.nextCheck).toBe(day(3).toISOString());
+  });
+
+  it('waits a day, counting nothing, for a configuration answer whose log line throws', async () => {
+    rig = await recheckRig();
+    const { owner, id } = await contractWithPass();
+    rig.stub.respondLookup(() => ({ status: 401, body: { error: 'credential' } }));
+    vi.mocked(console.error).mockImplementation(() => {
+      throw new Error('console failed');
+    });
+    rig.now = day(3);
+    await rig.call('GET', '/owner', { token: owner.token });
+    await rig.settle();
+    expect(rig.deps.ledger.pass(id)).toMatchObject({
+      checkFailures: 0,
+      nextCheck: day(4).toISOString(),
+    });
+    expect(lookupCalls()).toHaveLength(1);
+  });
+
+  it('reads nothing for re-checks while a secret is missing, though the service is reachable', async () => {
+    rig = await recheckRig();
+    const { owner, id } = await contractWithPass();
+    rig.configure(['CLUB_PASS_SEALING_SECRET']);
+    rig.statements.length = 0;
+    rig.now = day(3);
+    expect((await rig.call('GET', '/owner', { token: owner.token })).status).toBe(200);
+    expect(rig.statements.some((sql) => /next_check <=|BEGIN/.test(sql))).toBe(false);
+    expect(rig.tasks).toHaveLength(0);
+    expect(rig.deps.ledger.pass(id)?.nextCheck).toBe(day(3).toISOString());
+    expect(recheckUnits()).toEqual([]);
+    expect(lookupCalls()).toEqual([]);
+    expect(lines()).toEqual([]);
+    // With the secret back, the same request starts it.
+    rig.configure([]);
+    expect((await rig.call('GET', '/owner', { token: owner.token })).status).toBe(200);
+    expect(rig.tasks).toHaveLength(1);
+  });
+
+  it('takes each unit with its lease: one short of the cap, one of two due rows is leased', async () => {
+    rig = await recheckRig();
+    const { owner, id } = await contractWithPass();
+    const binding = String((await rig.call('GET', '/passes', { token: owner.token })).json.binding);
+    rig.stub.respond((call) => ok(call, { binding, acknowledged: true }));
+    const second = await rig.call('POST', '/passes/activate', {
+      token: owner.token,
+      body: { platform: 'android', purchaseToken: TOKEN_2 },
+    });
+    expect(second.json.result).toBe('applied');
+    const ids = [id, candidateId('android', 'production', PRODUCT, TOKEN_2)];
+    const cap = capsFor(100).caps.recheck;
+    rig.driver.run(
+      `INSERT INTO managed_pass_counters (bucket, subject, period, count) VALUES ('day', 'recheck', '2026-09-12', ?)`,
+      cap - 1,
+    );
+    rig.now = day(3);
+    expect((await rig.call('GET', '/owner', { token: owner.token })).status).toBe(200);
+    expect(rig.tasks).toHaveLength(1);
+    expect(recheckUnits()).toEqual([
+      { bucket: 'day', subject: 'recheck', period: '2026-09-12', count: cap },
+    ]);
+    expect(ids.map((one) => rig.deps.ledger.pass(one)?.nextCheck).sort()).toEqual([
+      day(3).toISOString(),
+      day(3, 3_600_000).toISOString(),
+    ]);
+    await rig.settle();
+    expect(lookupCalls()).toHaveLength(1);
+  });
+
+  it('leases only rows still due and still the contract’s when the block reads them again', async () => {
+    rig = await recheckRig();
+    const { owner, id } = await contractWithPass();
+    const revokedOne = await contractWithPass(TOKEN_2);
+    rig.deps.ledger.atomic(() => revokeBody(rig.deps, revokedOne.id, null, day(1)));
+    const leased = rig.deps.ledger.atomic(() =>
+      leaseRechecks(rig.deps, owner.id, [id, revokedOne.id], 450, day(3, -1)),
+    );
+    // Not yet due, revoked, or another contract's: nothing leased, nothing counted.
+    const leasedLater = rig.deps.ledger.atomic(() =>
+      leaseRechecks(rig.deps, revokedOne.owner.id, [revokedOne.id, id], 450, day(3)),
+    );
+    expect([leased, leasedLater]).toEqual([[], []]);
+    expect(recheckUnits()).toEqual([]);
+    expect(rig.deps.ledger.pass(id)?.nextCheck).toBe(day(3).toISOString());
+    expect(rig.deps.ledger.pass(revokedOne.id)?.nextCheck).toBeNull();
+  });
+
+  for (const first of ['re-check', 'activate'] as const) {
+    it(`ends consistent when a re-check and activate find one refund, the ${first} first`, async () => {
+      rig = await recheckRig();
+      const { owner, id } = await contractWithPass(TOKEN);
+      const binding = String(
+        (await rig.call('GET', '/passes', { token: owner.token })).json.binding,
+      );
+      rig.stub.respond((call) => ok(call, { binding, acknowledged: true }));
+      const later = await rig.call('POST', '/passes/activate', {
+        token: owner.token,
+        body: { platform: 'android', purchaseToken: TOKEN_2 },
+      });
+      expect(later.json.result).toBe('applied');
+      const laterId = candidateId('android', 'production', PRODUCT, TOKEN_2);
+      // Answers wait for their own gate, so the test chooses which block runs first.
+      let openLookups = (): void => {};
+      let openProofs = (): void => {};
+      const lookupsOpen = new Promise<void>((resolve) => (openLookups = resolve));
+      const proofsOpen = new Promise<void>((resolve) => (openProofs = resolve));
+      rig.stub.respondLookup(async (call): Promise<StubAnswer> => {
+        await lookupsOpen;
+        return lookupOk(
+          call,
+          rig.stub.store,
+          call.lookup!.reference === TOKEN ? { state: 'refunded' } : {},
+        );
+      });
+      rig.stub.respond(async (call): Promise<StubAnswer> => {
+        await proofsOpen;
+        return ok(call, { binding, state: 'refunded' });
+      });
+      rig.now = day(3);
+      await rig.call('GET', '/owner', { token: owner.token });
+      const refund = rig.call('POST', '/passes/activate', {
+        token: owner.token,
+        body: { platform: 'android', purchaseToken: TOKEN, preconsume: true },
+      });
+      // Two activations so far, then the two lookups and the refund's proof call.
+      await rig.stub.waitForCalls(5);
+      if (first === 're-check') {
+        openLookups();
+        await rig.settle();
+        expect(rig.deps.ledger.pass(id)?.state).toBe('revoked');
+        openProofs();
+      } else {
+        openProofs();
+        expect((await refund).status).toBe(409);
+        expect(rig.deps.ledger.pass(id)?.state).toBe('revoked');
+        openLookups();
+      }
+      const answered = await refund;
+      await rig.settle();
+      expect(answered.status).toBe(409);
+      expect(answered.json.error.code).toBe('pass_revoked');
+      // 362 days were left of the first pass: taken once, the later pass moved once.
+      expect(rig.deps.store.owner(owner.id)?.validUntil).toBe('2027-09-13T09:00:00.000Z');
+      expect(rig.deps.ledger.pass(laterId)).toMatchObject({
+        state: 'applied',
+        startsAt: day(3).toISOString(),
+        endsAt: '2027-09-13T09:00:00.000Z',
+      });
+      expect(rig.deps.ledger.pass(id)).toMatchObject({
+        state: 'revoked',
+        verifiedAt: day(3).toISOString(),
+      });
+      expect(rig.deps.ledger.marksOfPass(id)).toEqual([]);
+    });
+  }
+
+  const recoverRaces: Array<['re-check' | 'recover', 'refunded' | 'purchased', number]> = [
+    ['re-check', 'refunded', 409],
+    ['recover', 'refunded', 409],
+    ['re-check', 'purchased', 409],
+    ['recover', 'purchased', 200],
+  ];
+  for (const [first, recovered, status] of recoverRaces) {
+    it(`ends consistent when a re-check finds a refund while recover answers ${recovered}, the ${first} first`, async () => {
+      rig = await recheckRig();
+      const { owner, id } = await contractWithPass(TOKEN);
+      const binding = String(
+        (await rig.call('GET', '/passes', { token: owner.token })).json.binding,
+      );
+      rig.stub.respond((call) => ok(call, { binding, acknowledged: true }));
+      const later = await rig.call('POST', '/passes/activate', {
+        token: owner.token,
+        body: { platform: 'android', purchaseToken: TOKEN_2 },
+      });
+      expect(later.json.result).toBe('applied');
+      const laterId = candidateId('android', 'production', PRODUCT, TOKEN_2);
+      let openLookups = (): void => {};
+      let openProofs = (): void => {};
+      const lookupsOpen = new Promise<void>((resolve) => (openLookups = resolve));
+      const proofsOpen = new Promise<void>((resolve) => (openProofs = resolve));
+      rig.stub.respondLookup(async (call): Promise<StubAnswer> => {
+        await lookupsOpen;
+        return lookupOk(
+          call,
+          rig.stub.store,
+          call.lookup!.reference === TOKEN ? { state: 'refunded' } : {},
+        );
+      });
+      rig.stub.respond(async (call): Promise<StubAnswer> => {
+        await proofsOpen;
+        return ok(call, { binding, acknowledged: true, state: recovered });
+      });
+      rig.now = day(3);
+      await rig.call('GET', '/owner', { token: owner.token });
+      const recovering = rig.call('POST', '/passes/recover', {
+        body: { platform: 'android', purchaseToken: TOKEN },
+      });
+      // Two activations so far, then the two lookups and the recovery's proof call.
+      await rig.stub.waitForCalls(5);
+      if (first === 're-check') {
+        openLookups();
+        await rig.settle();
+        expect(rig.deps.ledger.pass(id)?.state).toBe('revoked');
+        openProofs();
+      } else {
+        openProofs();
+        expect((await recovering).status).toBe(status);
+        openLookups();
+      }
+      const answered = await recovering;
+      await rig.settle();
+      expect(answered.status).toBe(status);
+      if (status === 409) expect(answered.json.error.code).toBe('pass_revoked');
+      else expect(typeof answered.json.ownerToken).toBe('string');
+      // 362 days were left of the first pass: taken once, the later pass moved once.
+      expect(rig.deps.store.owner(owner.id)?.validUntil).toBe('2027-09-13T09:00:00.000Z');
+      expect(rig.deps.ledger.pass(laterId)).toMatchObject({
+        state: 'applied',
+        startsAt: day(3).toISOString(),
+        endsAt: '2027-09-13T09:00:00.000Z',
+      });
+      expect(rig.deps.ledger.pass(id)).toMatchObject({
+        state: 'revoked',
+        verifiedAt: day(3).toISOString(),
+      });
+      expect(rig.deps.ledger.marksOfPass(id)).toEqual([]);
+      expect(rig.deps.ledger.marksOfPass(laterId)).toEqual([]);
+    });
+  }
+});
+
+describe('waiting for re-checks on the Node server', () => {
+  const ROOT = '/api/v1/managed';
+
+  async function dueServer(stub: PassStub) {
+    const server = await startServer({ managed: true, passes: { stub } });
+    const created = await server.api(`${ROOT}/admin/owners`, {
+      token: MANAGED_ADMIN_KEY,
+      body: { reference: 'settle_owner', plan: 'trial', validUntil: null },
+    });
+    const owner = { token: String(created.json.ownerToken) };
+    const binding = (await server.api(`${ROOT}/passes`, { token: owner.token })).json.binding;
+    stub.respond((call) => ok(call, { binding, acknowledged: true }));
+    const applied = await server.api(`${ROOT}/passes/activate`, {
+      token: owner.token,
+      body: { platform: 'android', purchaseToken: TOKEN },
+    });
+    expect(applied.json.result).toBe('applied');
+    const id = candidateId('android', 'production', PRODUCT, TOKEN);
+    server.clock.now = new Date('2026-09-12T09:00:00.000Z');
+    const pass = async () =>
+      (await server.api(`${ROOT}/admin/passes/${id}`, { token: MANAGED_ADMIN_KEY })).json.pass;
+    return { server, owner, pass };
+  }
+
+  it('settle() resolves only once the started re-checks have written their rows', async () => {
+    const stub = await startPassStub();
+    const { server, owner, pass } = await dueServer(stub);
+    try {
+      stub.hold();
+      expect((await server.api(`${ROOT}/owner`, { token: owner.token })).status).toBe(200);
+      await stub.waitForCalls(2);
+      let settled = false;
+      const settling = server.settle().then(() => {
+        settled = true;
+      });
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      expect(settled).toBe(false);
+      stub.release();
+      await settling;
+      expect(await pass()).toMatchObject({
+        verifiedAt: '2026-09-12T09:00:00.000Z',
+        nextCheck: '2026-09-26T09:00:00.000Z',
+      });
+    } finally {
+      stub.release();
+      await server.close();
+      await stub.close();
+    }
+    expect(stub.problems).toEqual([]);
+  });
+
+  it('stops the server only after a held re-check has written its row', async () => {
+    const stub = await startPassStub();
+    const { server, owner, pass } = await dueServer(stub);
+    try {
+      stub.hold();
+      expect((await server.api(`${ROOT}/owner`, { token: owner.token })).status).toBe(200);
+      await stub.waitForCalls(2);
+      // A restart closes the registry; the task is released only once that has begun.
+      const restarting = server.reopen();
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      stub.release();
+      await restarting;
+      expect(await pass()).toMatchObject({
+        verifiedAt: '2026-09-12T09:00:00.000Z',
+        nextCheck: '2026-09-26T09:00:00.000Z',
+        checkFailures: 0,
+      });
+      expect(console.error).not.toHaveBeenCalled();
+    } finally {
+      stub.release();
+      await server.close();
+      await stub.close();
+    }
+    expect(stub.problems).toEqual([]);
   });
 });

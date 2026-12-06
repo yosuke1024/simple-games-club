@@ -35,7 +35,9 @@ export const nodeAtomic =
     }
   };
 
-export function createNodeManaged(config: Config): { api: ManagedApi; close(): void } | null {
+export function createNodeManaged(
+  config: Config,
+): { api: ManagedApi; close(): void; settle(): Promise<void> } | null {
   const managed = config.managedHosting;
   if (managed === undefined || managed === null) return null;
   const dir = join(config.dataDir, 'managed');
@@ -59,10 +61,21 @@ export function createNodeManaged(config: Config): { api: ManagedApi; close(): v
   const settings = passSettingsFrom(config.passEnv ?? {}, managed, false);
   const verifier: PassFetch | null =
     settings.url === null ? null : (url, init) => globalThis.fetch(url, init);
+  // Work an answer did not wait for (the pass re-checks), kept so shutdown can wait for it before
+  // the registry closes. A task never rejects; the handlers below only keep the set tidy.
+  const running = new Set<Promise<void>>();
   const api = createManagedApi({
     store,
     config: managed,
     passes: { ledger, settings, verifier },
+    defer: (task) => {
+      const promise = task();
+      running.add(promise);
+      const done = (): void => {
+        running.delete(promise);
+      };
+      promise.then(done, done);
+    },
     transport: {
       initialize: async (input) => tenant(input.club.id).initialize(input),
       connect: async (id, credential) => tenant(id).connect(credential),
@@ -75,6 +88,10 @@ export function createNodeManaged(config: Config): { api: ManagedApi; close(): v
   });
   return {
     api,
+    async settle() {
+      // A task may start another only through a request, but loop anyway until none is left.
+      while (running.size > 0) await Promise.allSettled([...running]);
+    },
     close() {
       for (const entry of tenants.values()) entry.db.close();
       tenants.clear();

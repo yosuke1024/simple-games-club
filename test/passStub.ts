@@ -8,6 +8,11 @@
  * What the service derives from an iOS proof — its environment, its binding — the fake derives
  * the same way, so a test cannot script an answer the service could never give without saying
  * so. Node reaches it at `url`; Workers through a service binding that calls `handle`.
+ *
+ * A re-check's lookup is answered, as the service answers it, from the store: here, the last
+ * answer the fake gave about that purchase to a proof call. A test scripts lookups apart from
+ * proofs (`respondLookup`), so a proof answer scripted for one purchase never reaches a re-check
+ * of another that happens to run meanwhile.
  */
 import { createHash } from 'node:crypto';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
@@ -47,7 +52,12 @@ export interface PassStub {
    * never give; a test expects none.
    */
   problems: string[];
+  /** Scripts the answers to proof calls (`activate`, `preconsume`, `recover`). */
   respond(fn: Responder): void;
+  /** Scripts the answers to re-check lookups; by default `fromStore`. */
+  respondLookup(fn: Responder): void;
+  /** The purchases the fake's store knows, as the service last answered about each. */
+  store: Map<string, StoreRecord>;
   /** Answers wait until `release`; calls are still recorded as they arrive. */
   hold(): void;
   release(): void;
@@ -275,8 +285,84 @@ function applePayload(
 const purchaseInvalid = { status: 400, body: { error: 'purchase-invalid' } } as const;
 const purchaseNotFound = { status: 404, body: { error: 'purchase-not-found' } } as const;
 
+/**
+ * The calls that carried a store proof (activate, preconsume, recover), without the re-check
+ * lookups: a re-check started by a request lands when it lands, so a count of proof calls stays
+ * exact whether or not one has.
+ */
+export const proofCalls = (stub: Pick<PassStub, 'calls'>): StubCall[] =>
+  stub.calls.filter((call) => call.lookup === undefined);
+
 /** Thrown for a scripted answer the service could never give; `handle` records it. */
 class Impossible extends Error {}
+
+/** A purchase as the fake's store holds it: the service's ten-key answer about it. */
+export type StoreRecord = Record<string, unknown> & {
+  id: string;
+  platform: string;
+  environment: string;
+  reference: string;
+};
+
+/**
+ * The purchase a lookup names, as the service finds it: by the Apple transaction id or the Play
+ * token. An Android lookup whose environment is not the store's is `purchase-invalid`; an iOS
+ * one is read in the environment it names and is not found there.
+ */
+function lookedUp(
+  call: StubCall,
+  store: ReadonlyMap<string, StoreRecord>,
+): StoreRecord | { status: number; body: unknown } {
+  const lookup = call.lookup;
+  if (lookup === undefined) throw new Impossible('not a lookup');
+  const record = [...store.values()].find(
+    (r) => r.platform === lookup.platform && r.reference === lookup.reference,
+  );
+  if (record === undefined) return purchaseNotFound;
+  if (record.environment !== lookup.environment) {
+    return lookup.platform === 'android' ? purchaseInvalid : purchaseNotFound;
+  }
+  return record;
+}
+
+/** What the store says now, changed from what it said before. */
+export interface LookupFields {
+  state?: 'purchased' | 'refunded' | 'pending';
+  /** Android only: the service always answers iOS with `true`. */
+  acknowledged?: boolean;
+  /** Android only, and only a plain id. */
+  orderId?: string | null;
+  /** The escape hatch for the product, as in `ok`. */
+  impossibleProductId?: string;
+}
+
+/**
+ * The service's answer to a lookup of a purchase its store knows, with what changed since; the
+ * id, platform, environment, reference and binding stay the store's. A purchase the store does
+ * not know is answered as the service would, with its refusal.
+ */
+export function lookupOk(
+  call: StubCall,
+  store: ReadonlyMap<string, StoreRecord>,
+  fields: LookupFields = {},
+): { status: number; body: unknown } {
+  const found = lookedUp(call, store);
+  if (!('id' in found)) return found;
+  const ios = found.platform === 'ios';
+  if (ios && fields.state === 'pending') throw new Impossible('a pending iOS purchase');
+  if (ios && fields.acknowledged === false) throw new Impossible('an unacknowledged iOS purchase');
+  if (ios && fields.orderId != null) throw new Impossible('an iOS order id');
+  if (fields.orderId != null && !plainOrderId(fields.orderId))
+    throw new Impossible('an order id the service would answer as null');
+  const body: Record<string, unknown> = { ...found };
+  if (fields.state !== undefined) body.state = fields.state;
+  // As `ok`: a payment not complete has no completion time yet.
+  if (fields.state === 'pending') body.purchasedAt = null;
+  if (fields.acknowledged !== undefined) body.acknowledged = fields.acknowledged;
+  if (fields.orderId !== undefined) body.orderId = fields.orderId;
+  if (fields.impossibleProductId !== undefined) body.productId = fields.impossibleProductId;
+  return { status: 200, body };
+}
 
 /**
  * The service's ten-key answer to a proof call, as it would compute it: the id from the platform,
@@ -366,6 +452,10 @@ export async function startPassStub(): Promise<PassStub> {
   const calls: StubCall[] = [];
   const problems: string[] = [];
   let responder: Responder = unknownPurchase;
+  const store = new Map<string, StoreRecord>();
+  /** The default for lookups: whatever the store holds, unchanged. */
+  const fromStore: Responder = (call) => lookupOk(call, store);
+  let lookupResponder: Responder = fromStore;
   let gate: Promise<void> | null = null;
   let open = (): void => {};
 
@@ -418,13 +508,27 @@ export async function startPassStub(): Promise<PassStub> {
     if (gate !== null) await gate;
     let answer: StubAnswer;
     try {
-      answer = await responder(call);
+      answer = await (call.lookup === undefined ? responder : lookupResponder)(call);
     } catch (error) {
       if (!(error instanceof Impossible)) throw error;
       problems.push(`a scripted answer the service never gives: ${error.message}`);
       return errorResponse(500, 'stub');
     }
     if (answer === 'drop') throw new Dropped();
+    // A proof answer is what the store now says about the purchase; a lookup reads it later.
+    const said = answer.body as Partial<StoreRecord> | undefined;
+    if (
+      call.proof !== undefined &&
+      answer.status === 200 &&
+      typeof said === 'object' &&
+      said !== null &&
+      typeof said.id === 'string' &&
+      typeof said.platform === 'string' &&
+      typeof said.environment === 'string' &&
+      typeof said.reference === 'string'
+    ) {
+      store.set(said.id, { ...(said as StoreRecord) });
+    }
     const html = answer.json === undefined && typeof answer.body === 'string';
     const text =
       answer.json ?? (typeof answer.body === 'string' ? answer.body : JSON.stringify(answer.body));
@@ -474,6 +578,10 @@ export async function startPassStub(): Promise<PassStub> {
     respond(fn) {
       responder = fn;
     },
+    respondLookup(fn) {
+      lookupResponder = fn;
+    },
+    store,
     hold() {
       gate = new Promise<void>((resolve) => {
         open = resolve;

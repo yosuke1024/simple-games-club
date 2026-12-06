@@ -21,11 +21,14 @@ Rules that follow from those documents and are not negotiable here:
   (`src/contracts/games.ts`, for club records) and nowhere else.
 - Ordinary members need no accounts, passwords, e-mail or OAuth. Managed owners have a
   self-service Trial or operator-provisioned Basic entitlement, which a verified store
-  pass can also extend (not enabled yet), and an access key. The 50-member owner
-  ad-removal benefit counts current memberships while hosting is active; it is not a
-  permanent purchase or a count of unique people across clubs. Tokens are hashed at rest
-  and pass references sealed, except the member invite token the owner must read back.
-- No polling, push, websockets, background jobs or gameplay telemetry. Owner
+  pass can also extend (on a deployment holding the pass secrets), and an access key.
+  The 50-member owner ad-removal benefit counts current memberships while hosting is
+  active; it is not a permanent purchase or a count of unique people across clubs.
+  Tokens are hashed at rest and pass references sealed, except the member invite token
+  the owner must read back.
+- No polling, push, websockets, scheduled or background jobs, store-notification
+  receivers or gameplay telemetry. The one exception is the pass refund re-check,
+  which starts only alongside an incoming request (no schedule, no timer). Owner
   summaries derive only from the bounded records members already chose to share;
   they must not imply a complete play history.
 - Two deployments, one contract. The API lives in `src/api/` and `src/http/api.ts`

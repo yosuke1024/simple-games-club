@@ -14,6 +14,7 @@ import {
 import {
   appleProof,
   ok,
+  proofCalls,
   startPassStub,
   type AnswerFields,
   type PassStub,
@@ -835,10 +836,11 @@ describe('POST /passes/activate before a consume (preconsume)', () => {
       ['revoked', '2026-01-10T00:00:00.000Z', '2027-01-10T00:00:00.000Z'],
       ['applied', '2026-03-10T00:00:00.000Z', '2027-03-10T00:00:00.000Z'],
     ]);
-    // Revoked in the ledger: refused again without asking.
-    const calls = stub.calls.length;
+    // Revoked in the ledger: refused again without asking. Both passes are past their first
+    // re-check point, so the lookups those requests started may land meanwhile: count proofs.
+    const calls = proofCalls(stub).length;
     expectError(await activate(who, android(TOKEN, true)), 409, 'pass_revoked');
-    expect(stub.calls).toHaveLength(calls);
+    expect(proofCalls(stub)).toHaveLength(calls);
   });
 });
 
