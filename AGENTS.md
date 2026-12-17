@@ -6,7 +6,7 @@ repository, which owns the product decisions:
 
 1. `docs/PROJECT_CONTEXT.md` — the shared entry point.
 2. `docs/PRODUCT_PRINCIPLES.md`「Club House」 — the boundary between Core and this layer,
-   and the cost ceiling a hosted deployment must stay under.
+   and the rules for the server PixApps operates for Club House (「Club House のサーバー」).
 3. `docs/architecture/club.md` — **the contract this server implements**. §5 is the
    API, §7 the invite URL, §8 the setup key / hosting model, §14 the decided points.
 4. `docs/architecture/managed-clubs.md` — the 2026-10-23 amendment for managed

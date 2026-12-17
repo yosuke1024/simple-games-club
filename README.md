@@ -54,10 +54,13 @@ A one-click template is planned. Until then, from this repository:
 
 ### Cloudflare Workers
 
-The same server as a Worker and one SQLite-backed Durable Object, on the
-Workers Free plan ([docs/cloudflare.md](docs/cloudflare.md) has the
-architecture, the plan's limits from Cloudflare's own documentation, and the
-measured cost drivers). From this repository, with a Cloudflare account:
+The same server as a Worker and one SQLite-backed Durable Object. It was written
+to run on the Workers Free plan and was first deployed there (2026-10-02); on
+2026-12-04 the product owner reported that the account holding the deployment at
+club.pixapps.ai is on the Workers Paid plan. [docs/cloudflare.md](docs/cloudflare.md)
+has the architecture, both plans' limits from Cloudflare's own documentation as
+read on 2026-10-01, the measured cost drivers and, at its top, what that report
+changes. From this repository, with a Cloudflare account:
 
 ```sh
 pnpm install

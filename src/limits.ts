@@ -29,8 +29,9 @@ export interface Limits {
   /**
    * How many better rows `rankOf` counts before it gives up and reports the
    * rank as unknown (`null`). A rank is a count over the index, and every
-   * entry it touches is a row read; the free plan allows 5,000,000 a day
-   * (docs/cloudflare.md §4), so the count stops here instead of growing with
+   * entry it touches is a row read, which Cloudflare meters: 5,000,000 a day
+   * on its free plan, billed past the included amount on its paid one
+   * (docs/cloudflare.md §2), so the count stops here instead of growing with
    * the club. A viewer ranked below this is shown without a number.
    */
   rankingRankScan: number;
