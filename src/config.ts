@@ -34,7 +34,21 @@ export interface Config extends ApiConfig {
   managedHosting?: ManagedConfig | null;
   /** The app that may open this server's invite links (src/http/appLinks.ts). */
   appLinks: AppLinksConfig;
+  /** The raw `CLUB_PASS_*` strings; the managed service reads them (src/managed/pass.ts). */
+  passEnv?: Record<string, string | undefined>;
 }
+
+const PASS_ENV_NAMES = [
+  'CLUB_PASS_VERIFICATION_URL',
+  'CLUB_PASS_VERIFICATION_SECRET',
+  'CLUB_PASS_SEALING_SECRET',
+  'CLUB_PASS_PRODUCT_IOS',
+  'CLUB_PASS_PRODUCT_ANDROID',
+  'CLUB_PASS_SALES',
+  'CLUB_PASS_TEST_PURCHASES',
+  'CLUB_PASS_RECOVER_PROOF_HOURS',
+  'CLUB_PASS_CAP_PERCENT',
+] as const;
 
 const blankToNull = (value: string | undefined): string | null => {
   const trimmed = value?.trim() ?? '';
@@ -105,6 +119,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     corsOrigins,
     managedHosting: managedConfigFrom(env, corsOrigins),
     appLinks: appLinksFrom(env),
+    passEnv: Object.fromEntries(PASS_ENV_NAMES.map((name) => [name, env[name]])),
     hosting: hostingFrom(env),
     openJoin: env.CLUB_OPEN_JOIN === '1',
     onlineVerificationSecret: blankToNull(env.CLUB_ONLINE_VERIFICATION_SECRET),

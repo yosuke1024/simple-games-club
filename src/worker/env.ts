@@ -47,6 +47,18 @@ export interface Env {
    * the cost measurement only; wrangler.toml never sets it (test/units.test.ts).
    */
   CLUB_TEST_MODE?: string;
+  /** The pass verification service, bound directly; without it `CLUB_PASS_VERIFICATION_URL` is used. */
+  PASS_VERIFIER?: Fetcher;
+  /** The 12-month owner pass (src/managed/pass.ts); any of them missing or malformed turns it off. */
+  CLUB_PASS_VERIFICATION_URL?: string;
+  CLUB_PASS_VERIFICATION_SECRET?: string;
+  CLUB_PASS_SEALING_SECRET?: string;
+  CLUB_PASS_PRODUCT_IOS?: string;
+  CLUB_PASS_PRODUCT_ANDROID?: string;
+  CLUB_PASS_SALES?: string;
+  CLUB_PASS_TEST_PURCHASES?: string;
+  CLUB_PASS_RECOVER_PROOF_HOURS?: string;
+  CLUB_PASS_CAP_PERCENT?: string;
 }
 
 export interface WorkerSettings {

@@ -25,13 +25,29 @@ export type ErrorCode =
   | 'too_large'
   | 'rate_limited'
   | 'unsupported_version'
-  | 'internal_error';
+  | 'internal_error'
+  // The 12-month owner pass (managed-clubs.md「パスの API」).
+  | 'passes_disabled'
+  | 'purchase_invalid'
+  | 'pass_bound_elsewhere'
+  | 'pass_unbound'
+  | 'pass_revoked'
+  | 'pass_verification_unavailable'
+  | 'pass_not_found'
+  | 'pass_proof_stale'
+  | 'recover_limited'
+  | 'force_required';
 
 export class ApiError extends Error {
   constructor(
     readonly status: number,
     readonly code: ErrorCode,
     message: string,
+    /**
+     * Extra booleans beside `code` and `message` in the error object; the only one the contract
+     * names is `appliedElsewhere` of `pass_bound_elsewhere`.
+     */
+    readonly details?: Readonly<Record<string, boolean>>,
   ) {
     super(message);
     this.name = 'ApiError';

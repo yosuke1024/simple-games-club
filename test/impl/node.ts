@@ -13,6 +13,7 @@ import {
   MANAGED_SECRET,
   apiCaller,
   newClock,
+  passVars,
   type ServerOptions,
   type TestServer,
 } from '../helpers.js';
@@ -49,6 +50,13 @@ export async function startNodeServer(overrides: Partial<ServerOptions>): Promis
             corsOrigins: options.corsOrigins,
           }
         : null,
+      passEnv:
+        options.passes === null
+          ? {}
+          : {
+              ...passVars(options.passes),
+              CLUB_PASS_VERIFICATION_URL: options.passes.stub.url,
+            },
     };
     db = openDatabase(join(dir, 'club.sqlite'));
     const app = createApp({
