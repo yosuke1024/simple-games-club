@@ -27,6 +27,8 @@ export interface AppOptions {
 export interface App {
   handle: (req: IncomingMessage, res: ServerResponse) => void;
   store: Store;
+  /** Resolves once the work earlier answers did not wait for (pass re-checks) has finished. */
+  settle(): Promise<void>;
   close(): void;
 }
 
@@ -182,5 +184,10 @@ export function createApp(options: AppOptions): App {
     }
   };
 
-  return { handle, store, close: () => managed?.close() };
+  return {
+    handle,
+    store,
+    settle: () => managed?.settle() ?? Promise.resolve(),
+    close: () => managed?.close(),
+  };
 }

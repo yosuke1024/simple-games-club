@@ -45,6 +45,12 @@ export interface TestServer {
   url: string;
   clock: Clock;
   api(path: string, init?: RequestInit_): Promise<Reply>;
+  /**
+   * Node: resolves once the work earlier answers did not wait for (pass re-checks) has finished.
+   * Workers: that work runs under the Durable Object's `waitUntil`, which nothing outside workerd
+   * can await, so this resolves at once and a test polls for the result instead.
+   */
+  settle(): Promise<void>;
   /** Restarts the server on the same database, optionally with new env-like settings. */
   reopen(overrides?: Partial<ServerOptions>): Promise<void>;
   close(): Promise<void>;
@@ -81,6 +87,11 @@ export interface PassOptions {
   capPercent?: number;
   /** `CLUB_PASS_PRODUCT_IOS` / `_ANDROID`; both `PASS_PRODUCT` when absent. */
   products?: { ios: string; android: string };
+  /**
+   * Names left unset, as on a deployment whose secrets are not put yet: the service is reachable
+   * (the URL, or the binding) while the settings are not complete.
+   */
+  omit?: readonly string[];
 }
 
 /** The `CLUB_PASS_*` strings a deployment would set for `passes`, the target left out. */
@@ -96,6 +107,7 @@ export function passVars(passes: PassOptions): Record<string, string> {
   if (passes.proofHours !== undefined)
     vars.CLUB_PASS_RECOVER_PROOF_HOURS = String(passes.proofHours);
   if (passes.capPercent !== undefined) vars.CLUB_PASS_CAP_PERCENT = String(passes.capPercent);
+  for (const name of passes.omit ?? []) delete vars[name];
   return vars;
 }
 

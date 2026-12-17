@@ -2,12 +2,22 @@
 # managed Club Houses on one origin) on its workers.dev address, with its own
 # Durable Objects, so a release can be walked through end to end — create a Trial,
 # invite, join, play — before club.pixapps.ai changes. Keep it in step with
-# wrangler.toml; only the address, the object name and the client origins differ.
+# wrangler.toml; only the address, the object name, the client origins and the
+# pass cap percent differ.
 #
-# Set on this deployment (never the production values):
+# Set on this deployment (never the production values, with the one exception
+# named below):
 #   wrangler secret put CLUB_MANAGED_SECRET --config wrangler.staging.toml
 #   wrangler secret put CLUB_MANAGED_ADMIN_KEY --config wrangler.staging.toml
 #   wrangler secret put CLUB_SETUP_KEY --config wrangler.staging.toml   # to claim the Public club
+#   wrangler secret put CLUB_PASS_VERIFICATION_SECRET --config wrangler.staging.toml
+#   wrangler secret put CLUB_PASS_SEALING_SECRET --config wrangler.staging.toml
+# Without both pass secrets the pass routes answer as not configured and nothing
+# else changes. The exception: CLUB_PASS_VERIFICATION_SECRET is the value
+# remote-signaling holds as PASS_VERIFICATION_SECRET, and there is one
+# remote-signaling, so this one name carries the same value as production.
+# CLUB_PASS_SEALING_SECRET is this deployment's own, differs from every other
+# secret, and must stay stable.
 name = "simple-games-club-staging"
 main = "src/worker/index.ts"
 compatibility_date = "2026-09-01"
@@ -35,6 +45,13 @@ class_name = "ManagedDirectoryObject"
 name = "MANAGED_CLUB"
 class_name = "ManagedClubObject"
 
+# The pass verification window of remote-signaling (POST /v1/store/pass-verifications),
+# called from inside the directory object: the same remote-signaling as production.
+# The bound Worker must already exist in this account when this file is deployed.
+[[services]]
+binding = "PASS_VERIFIER"
+service = "simple-games-remote-beta"
+
 # The same tags as wrangler.toml, so the step from v1 to v2 is rehearsed here too.
 [[migrations]]
 tag = "v1"
@@ -50,6 +67,14 @@ CLUB_OPEN_JOIN = "1"
 CLUB_LIMITS = '{"maxMembers": 10000}'
 CLUB_HOSTING_PROVIDER = "cloudflare"
 CLUB_MANAGED_ENABLED = "1"
+CLUB_PASS_PRODUCT_IOS = "club_pass_12m"
+CLUB_PASS_PRODUCT_ANDROID = "club_pass_12m"
+# A release is walked through here with the stores' test purchases (production
+# accepts them too, for app review). Test passes are counted apart, listed with
+# GET /admin/passes?filter=test and removed with POST /admin/passes/:id/revoke.
+CLUB_PASS_TEST_PURCHASES = "accept"
+# Staging calls the same remote-signaling, whose daily budget both deployments share.
+CLUB_PASS_CAP_PERCENT = "10"
 # The web build served by this Worker is same-origin; the Vite dev server is the
 # only other client a staging check needs.
 CLUB_CORS_ORIGINS = "http://localhost:5173"

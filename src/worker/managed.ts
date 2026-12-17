@@ -131,6 +131,9 @@ export class ManagedDirectoryObject extends DurableObject<Env> {
       store,
       config,
       passes: { ledger, settings, verifier },
+      // No alarm and no schedule: a re-check starts only with a request. A task cut off
+      // keeps its lease, and a later request picks the row again.
+      defer: (task) => ctx.waitUntil(task()),
       transport: {
         initialize: async (input) => tenant(input.club.id).initialize(input),
         connect: async (id, credential) => tenant(id).connectOwner(credential),

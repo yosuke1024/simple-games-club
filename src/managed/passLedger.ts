@@ -353,6 +353,50 @@ export class PassLedger {
     );
   }
 
+  /**
+   * The contract's applied passes whose re-check is due at `now`, earliest first. A plain read
+   * outside any block: a request with nothing due must not take the registry's write lock.
+   */
+  duePasses(ownerId: string, now: string, limit: number): PassRow[] {
+    return this.db
+      .all(
+        `SELECT * FROM managed_passes
+        WHERE owner_id = ? AND state = 'applied' AND next_check IS NOT NULL AND next_check <= ?
+        ORDER BY next_check LIMIT ?`,
+        ownerId,
+        now,
+        limit,
+      )
+      .map(rowOf);
+  }
+
+  /** A re-check's lease, a retry, or the end of re-checks (null). */
+  setNextCheck(id: string, nextCheck: string | null): void {
+    this.db.run('UPDATE managed_passes SET next_check = ? WHERE id = ?', nextCheck, id);
+  }
+
+  /** A re-check the store answered `purchased`: the failures start again from none. */
+  recordRecheck(id: string, acknowledged: boolean, now: string, nextCheck: string | null): void {
+    this.db.run(
+      `UPDATE managed_passes SET verified_at = ?, acknowledged = ?, check_failures = 0,
+        next_check = ? WHERE id = ?`,
+      now,
+      acknowledged ? 1 : 0,
+      nextCheck,
+      id,
+    );
+  }
+
+  /** A re-check that failed: its count, and when (if ever) to try again. */
+  recordRecheckFailures(id: string, failures: number, nextCheck: string | null): void {
+    this.db.run(
+      'UPDATE managed_passes SET check_failures = ?, next_check = ? WHERE id = ?',
+      failures,
+      nextCheck,
+      id,
+    );
+  }
+
   count(key: CounterKey): number {
     const row = this.db.get(
       'SELECT count FROM managed_pass_counters WHERE bucket = ? AND subject = ? AND period = ?',

@@ -9,8 +9,16 @@
 #   wrangler secret put CLUB_SECRET      # optional; generated into the object when absent
 #   wrangler secret put CLUB_MANAGED_SECRET     # managed hosting; 32+ random characters
 #   wrangler secret put CLUB_MANAGED_ADMIN_KEY  # managed hosting; 32+, distinct from the above
+#   wrangler secret put CLUB_PASS_VERIFICATION_SECRET  # the 12-month pass (docs/managed.md)
+#   wrangler secret put CLUB_PASS_SEALING_SECRET       # the 12-month pass; keep it stable
 # Put both managed secrets before the first deploy of this file: without them the
 # managed routes answer 500 (the Public Club House is unaffected).
+# Without both pass secrets the pass routes answer as not configured and nothing
+# else changes. CLUB_PASS_VERIFICATION_SECRET is the value remote-signaling holds
+# as PASS_VERIFICATION_SECRET: there is one remote-signaling, so production and
+# staging carry the same value for this one name. CLUB_PASS_SEALING_SECRET is
+# this deployment's own, differs from every other secret, and must stay stable:
+# a new value makes every stored pass reference unreadable.
 # Never CLUB_TEST_MODE (test/units.test.ts checks).
 name = "simple-games-club"
 main = "src/worker/index.ts"
@@ -44,6 +52,13 @@ class_name = "ManagedDirectoryObject"
 name = "MANAGED_CLUB"
 class_name = "ManagedClubObject"
 
+# The pass verification window of remote-signaling (POST /v1/store/pass-verifications),
+# called from inside the directory object. The bound Worker must already exist in
+# this account when this file is deployed.
+[[services]]
+binding = "PASS_VERIFIER"
+service = "simple-games-remote-beta"
+
 # SQLite storage is the only backend the Free plan allows, and the type is
 # fixed at creation (docs/cloudflare.md).
 [[migrations]]
@@ -73,6 +88,13 @@ CLUB_HOSTING_PROVIDER = "cloudflare"
 # Managed Club Houses on this same origin: invites are
 # https://club.pixapps.ai/join#club=…, endpoints https://club.pixapps.ai/clubs/<id>.
 CLUB_MANAGED_ENABLED = "1"
+# The 12-month pass's store products (docs/managed.md「12-month pass」).
+CLUB_PASS_PRODUCT_IOS = "club_pass_12m"
+CLUB_PASS_PRODUCT_ANDROID = "club_pass_12m"
+# App review buys in the stores' test environment against this deployment. Test
+# passes are counted apart, listed with GET /admin/passes?filter=test and removed
+# with POST /admin/passes/:id/revoke.
+CLUB_PASS_TEST_PURCHASES = "accept"
 # The app that opens invite links when it is installed (src/http/appLinks.ts).
 # Android: the upload key (directly installed APKs) and Play's app-signing key.
 CLUB_ANDROID_PACKAGE = "com.pixapps.simplegames"

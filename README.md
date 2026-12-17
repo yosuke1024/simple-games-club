@@ -12,8 +12,10 @@ board on the device; this server holds a club's members, the challenges they
 post (a game, a mode, a seed) and each member's result for a challenge — the
 figures the result screen showed, and a nickname. There are no accounts,
 passwords or e-mail addresses, no notifications, and nothing runs in the
-background. Results are compared only within one challenge — the same board,
-the same mode — and nothing accumulates across challenges.
+background, with one exception: the managed service's pass refund re-check,
+which starts only alongside an incoming request (no schedule, no timer).
+Results are compared only within one challenge — the same board, the same
+mode — and nothing accumulates across challenges.
 
 In self-hosted mode, whoever creates a club hosts it, pays for it and can delete it. The product
 decisions live in the simple-games repository: `docs/PRODUCT_PRINCIPLES.md`
@@ -33,9 +35,9 @@ simple-games `docs/architecture/managed-clubs.md`. See [the managed runbook](doc
 for configuration, Trial bootstrap, operator-issued Basic upgrades, the conditional
 50-member owner ad-removal benefit, access-key recovery and release
 gates. Pricing is not part of this repository. A 12-month pass ledger verified
-through remote-signaling is being added (docs/managed.md); it is not enabled in
-`wrangler.toml` and no purchase screen has shipped. This does not deploy or alter
-the existing public service.
+through remote-signaling is being added (docs/managed.md); it is enabled on a
+deployment only when its two secrets are set, and no purchase screen has shipped.
+This does not deploy or alter the existing public service.
 
 ## Deploy
 
