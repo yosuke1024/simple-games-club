@@ -187,6 +187,10 @@ Rotate with the operator API, then deliver the new owner key and reconnect each
 club from the client. Rotation invalidates the old global owner key and every
 contract-holder member key. Holder member IDs and records remain unchanged;
 ordinary members and separately delegated owners keep their own credentials.
+An owner can also obtain a new key with a store purchase of the pass
+(`POST /passes/recover`, see
+[Owner key recovery with a purchase](#owner-key-recovery-with-a-purchase)); it runs
+the same reissue as the operator rotation.
 
 Credential versions only advance. Every managed club request carries the current
 trusted credential version from the registry, so a partially failed rotation is
@@ -285,14 +289,15 @@ with `/api/v1/managed`. Errors have the usual `{error: {code, message}}` shape;
 `pass_bound_elsewhere` adds the boolean `appliedElsewhere` inside `error`. Every
 answer is `Cache-Control: no-store`. Request bodies must be `application/json` and at
 most 34,000 bytes (413 `too_large`). This version has `GET /passes`,
-`POST /passes/activate` and the operator routes below; `POST /passes/recover` and
-`POST /admin/passes/:id/revoke` belong to later changes and answer 404 `not_found`.
+`POST /passes/activate`, `POST /passes/recover` and the operator routes below;
+`POST /admin/passes/:id/revoke` belongs to a later change and answers 404 `not_found`.
 
 A purchase proof is exactly `{platform: "ios", signedTransaction}` (the StoreKit 2
 JWS: three base64url parts, at most 32,768 characters) or
 `{platform: "android", purchaseToken}` (1–8,192 characters, no whitespace). On
 `activate` an Android proof may add `"preconsume": true`, sent just before the app
-consumes a purchase. Any other key or value is 400 `invalid_request`. An iOS proof
+consumes a purchase; `recover` takes no `preconsume`. Any other key or value is 400
+`invalid_request`. An iOS proof
 whose payload cannot be read, or lacks numeric transaction ids or a
 `Production`/`Sandbox` environment, is 400 `purchase_invalid` before anything is
 counted. The payload is read only to find the ledger row and to check that
@@ -364,6 +369,97 @@ except for a revoked purchase. A refund reported by remote-signaling is applied 
 [The refund rule](#the-refund-rule)) and answered 409 `pass_revoked` before any
 binding is compared, whoever sent it.
 
+### Owner key recovery with a purchase
+
+`POST /passes/recover` takes no key: its body is a purchase proof without
+`preconsume`, and the contract the purchase belongs to gets a new owner key.
+
+| Status | Body or code                                              | When                                                                                                                                                                                                                                 |
+| ------ | --------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| 200    | `{v: 1, result: "recovered", applied, ownerToken, owner}` | A new owner key was issued; `ownerToken` is that key, shown only here; `applied` says whether this request also applied the purchase; `owner` is as in `GET /owner`                                                                  |
+| 400    | `invalid_request`                                         | Body shape or content type (413 `too_large` above 34,000 bytes)                                                                                                                                                                      |
+| 400    | `purchase_invalid`                                        | Unreadable iOS payload, or one without a numeric `signedDate`; remote-signaling answers the purchase is invalid; a test purchase on a deployment set to refuse test purchases (nothing written)                                      |
+| 404    | `passes_disabled`                                         | Not configured                                                                                                                                                                                                                       |
+| 404    | `pass_not_found`                                          | No contract is found for this proof; remote-signaling does not know the purchase, or its payment is not complete; the purchase's binding is missing or is not that contract's; the contract was just deleted                         |
+| 409    | `pass_revoked`                                            | Refunded or revoked                                                                                                                                                                                                                  |
+| 409    | `pass_proof_stale`                                        | The iOS proof was signed longer ago than the proof window (24 hours by default)                                                                                                                                                      |
+| 429    | `rate_limited`                                            | Ten recoveries a minute from one sender, or the contract's ten verification calls of the UTC day; see [Limits](#limits)                                                                                                              |
+| 429    | `recover_limited`                                         | Only: the contract's three key reissues of the UTC day are used up; the owner tries again after 00:00 UTC                                                                                                                            |
+| 500    | `internal_error`                                          | Unexpected failure, for example a club that could not be re-keyed (below)                                                                                                                                                            |
+| 503    | `pass_verification_unavailable`                           | The deployment's `recover` day cap or its unpaid share is used up; remote-signaling failed, timed out, answered malformed or about another product; another rotation replaced the new key before the answer, or reached a club first |
+
+`recover` never answers 401: the caller has no key, and the app must not treat any
+answer here as its stored key being refused.
+
+The contract is found before anything is counted. An iOS proof is looked up by the
+binding its payload carries (`appAccountToken`, compared without regard to case);
+the pass ledger is not consulted for an iOS purchase until remote-signaling has
+verified it, so a forged payload learns nothing about another contract's purchases.
+A proof whose binding matches no contract is answered 404 without asking
+remote-signaling. An Android contract is found only through a purchase already
+applied to it: a revoked one is answered 409 `pass_revoked`, and an unknown one, or
+one kept from a deleted contract, 404, both without asking remote-signaling. An iOS
+purchase not yet applied is applied to the contract by the recovery (`applied:
+true`) before the new key is issued.
+
+The order that matters to an operator:
+
+1. The sender limiter (10 a minute per client address), on every request.
+2. The configuration (404 `passes_disabled`), then the body.
+3. For iOS, the payload's `signedDate`: missing or not a number is 400
+   `purchase_invalid`; older than the proof window is 409 `pass_proof_stale`.
+   Neither is counted in the registry.
+4. The contract, as above.
+5. The registry counts, in one transaction, in this order: the contract's reissues of
+   the UTC day (429 `recover_limited`), its verification calls of the UTC day (429
+   `rate_limited`), the deployment's `recover` day cap, then, for an unpaid
+   contract, the unpaid share (503 `pass_verification_unavailable`). An allowed
+   request counts one verification call for the contract, one unit of the day cap
+   and, when the contract is unpaid, one of the unpaid share. It does not count a
+   reissue.
+6. remote-signaling. A refund it reports is applied (see
+   [The refund rule](#the-refund-rule)) and answered 409 `pass_revoked`. A pending
+   purchase is 404 and nothing is stored. The purchase's binding must equal the
+   contract's, otherwise 404.
+7. One transaction: the contract is read again (404 if it is gone), the reissues of
+   the day are checked again, the purchase is applied when needed (a purchase
+   already applied records remote-signaling's answer, whether the store reports it
+   acknowledged and the time it was verified, as `activate` does), the registry's
+   owner key hash is replaced and one reissue is counted. The reissue counter is
+   committed together with the key rotation, so a re-key that fails afterwards has
+   still used one of the three daily reissues.
+8. Each ready club is re-keyed at once, as the operator rotation does. A club that
+   already holds a newer credential version, because another rotation won, refuses
+   the one issued here; the answer is then 503.
+9. When an iOS proof was already applied to the contract and carries another
+   transaction id than the one stored, the pass is marked `transaction_differs` once.
+   This does not change the answer. A recovery that stopped at step 8 writes no
+   mark; the next recovery or `activate` with that proof does.
+10. The contract is read last. If it is gone, or another rotation replaced the key
+    meanwhile, the answer is 503 and the key issued here is never shown; otherwise 200.
+
+Only step 7 counts a reissue: a 400, 404, 409 or 503 answer before it leaves the
+three reissues of the day as they were. The old owner key stops working at step 7,
+and the holder's member key in each club when that club is re-keyed.
+
+Every successful recovery replaces the key, as two operator rotations in a row do.
+When two recoveries of one contract are in flight, the one whose rotation commits
+last holds the contract's key, and the other's 200 carried a key that has since been
+replaced; the app does not send proofs in parallel.
+
+A stop in the middle: when a club cannot be re-keyed in step 8, the new key and its
+reissue are already committed, some clubs are re-keyed, the answer is 500
+`internal_error` (503 when another rotation has replaced the key by then), and the
+new key is never shown. The old owner key is already dead.
+In a club not yet re-keyed, the holder's old member key dies at that club's next
+forwarded request, because every forward carries the registry's current credential
+version. The app offers to try again and, on the owner's action, sends the same proof
+again; that is a second reissue. Three such failures in one UTC day leave the owner
+with `recover_limited` until 00:00 UTC; the backup and the operator rotation remain.
+
+The new key appears only in the 200 body: it is not logged and no error carries it.
+The fixed log lines are those of `activate` below.
+
 No pass answer is logged with request data. Besides lines naming a malformed pass
 setting, the pass code writes only these fixed error lines:
 `pass verifier answered another product` (a 503: the two services disagree on the
@@ -375,23 +471,30 @@ comparison).
 
 ### Limits
 
-| Limit                                                                                | Value                                                               | Over it                             |
-| ------------------------------------------------------------------------------------ | ------------------------------------------------------------------- | ----------------------------------- |
-| Owner routes, both pass routes included                                              | 60 a minute per contract (memory)                                   | 429 `rate_limited`                  |
-| `activate` attempts that reach remote-signaling, `preconsume` included, per contract | 6 per UTC clock hour and 24 per UTC day (registry)                  | 429 `rate_limited`                  |
-| The deployment's day caps (UTC day, registry): one budget for all its contracts      | `activate` 450, `preconsume` 225 (defaults)                         | 503 `pass_verification_unavailable` |
-| The unpaid shares of those caps (registry)                                           | `activate` 300, `preconsume` 75 (defaults)                          | 503 `pass_verification_unavailable` |
-| Attempts of unpaid contracts per client address (memory, sliding)                    | 12 an hour; IPv6 counted by its /64, an IPv4-mapped address as IPv4 | 429 `rate_limited`                  |
+| Limit                                                                                | Value                                                                | Over it                             |
+| ------------------------------------------------------------------------------------ | -------------------------------------------------------------------- | ----------------------------------- |
+| Owner routes, `GET /passes` and `activate` included                                  | 60 a minute per contract (memory)                                    | 429 `rate_limited`                  |
+| `activate` attempts that reach remote-signaling, `preconsume` included, per contract | 6 per UTC clock hour and 24 per UTC day (registry)                   | 429 `rate_limited`                  |
+| The deployment's day caps (UTC day, registry): one budget for all its contracts      | `activate` 450, `preconsume` 225 (defaults)                          | 503 `pass_verification_unavailable` |
+| The unpaid shares of those caps (registry)                                           | `activate` 300, `preconsume` 75 (defaults)                           | 503 `pass_verification_unavailable` |
+| Attempts of unpaid contracts per client address (memory, sliding)                    | 12 an hour; IPv6 counted by its /64, an IPv4-mapped address as IPv4  | 429 `rate_limited`                  |
+| `recover` requests per client address (memory, sliding), every request               | 10 a minute; IPv6 counted by its /64, an IPv4-mapped address as IPv4 | 429 `rate_limited`                  |
+| `recover` requests that reach remote-signaling, per contract                         | 10 per UTC day (registry)                                            | 429 `rate_limited`                  |
+| Owner keys reissued by `recover`, per contract                                       | 3 per UTC day (registry)                                             | 429 `recover_limited`               |
+| The deployment's `recover` day cap (UTC day, registry)                               | 90 (default)                                                         | 503 `pass_verification_unavailable` |
+| Its unpaid share (registry)                                                          | 30 (default)                                                         | 503 `pass_verification_unavailable` |
 
 A contract is unpaid when it has no applied production pass: every Trial, an
 operator-granted Basic that never bought, one whose only production pass was
 revoked, and one whose applied passes are all test purchases. The day caps and their
 shares are defaults that a setting scales (described when the feature is complete);
-the per-contract counts are fixed. Refusals come in this order: the contract's hour,
+the per-contract counts are fixed. Refusals of `activate` come in this order: the contract's hour,
 its day, the deployment's day cap, the unpaid share, then the address limiter, which
 is consulted only for an attempt the registry counts allow, so a refused attempt
-spends no address unit. A counted attempt is never returned, whatever the answer,
-`pending` included. The registry counts survive restarts; the address limiter lives
+spends no address unit. `recover`'s order is given in
+[Owner key recovery with a purchase](#owner-key-recovery-with-a-purchase); its
+sender limiter answers every request first, whatever it names. A counted attempt is
+never returned, whatever the answer, `pending` included. The registry counts survive restarts; the address limiter lives
 in the memory of the directory object (Workers) or the process (Node) and is emptied
 by an eviction or a restart. Its client address is `CF-Connecting-IP` on Workers; on
 Node it is the first `X-Forwarded-For` hop unless `CLUB_TRUST_PROXY=0`, so without a
@@ -400,7 +503,10 @@ proxy that replaces that header a caller chooses its own key.
 An attempt is counted in the UTC clock hour and day it arrived in. One that arrives
 in an hour two or more before the latest hour any contract was counted in is answered
 429 `rate_limited` and counts nothing, because the rows of its own hour may already
-be gone; the day counts follow the same rule with days. With a correct clock only a
+be gone; the day counts follow the same rule with days, `recover`'s included, each
+with its own answer (429 `recover_limited` for the reissues, 429 `rate_limited` for
+the verification calls, 503 `pass_verification_unavailable` for the day cap and the
+unpaid share). With a correct clock only a
 request held open for more than an hour meets this. On the Node server, a host clock
 that ran ahead and was set back answers every contract's attempts that would reach
 remote-signaling this way until its clock hour is within one of the latest hour
@@ -409,7 +515,8 @@ counted in.
 ### The refund rule
 
 In this version a refund is found only when that purchase is sent again to
-`POST /passes/activate` (normally the app's `preconsume` send on Android). There are
+`POST /passes/activate` (normally the app's `preconsume` send on Android) or to
+`POST /passes/recover`. There are
 no re-checks yet and no route that revokes a production pass, so a refund made in a
 store console, or one Apple reports, changes nothing here until then.
 
@@ -561,7 +668,10 @@ When another contract sends such a purchase again, an Android purchase is answer
 from the ledger with 409 `pass_bound_elsewhere`, `appliedElsewhere: true`; an iOS
 purchase gets the same answer after remote-signaling has verified it; a revoked one
 gets 409 `pass_revoked`. No answer separates "applied to another live contract" from
-"applied to a deleted contract".
+"applied to a deleted contract". `POST /passes/recover` finds no contract for such a
+purchase: an Android one is answered 404 `pass_not_found` without asking
+remote-signaling, and an iOS proof carries a binding that no longer exists, which is
+answered the same way.
 
 ## Validation and deployment boundary
 
@@ -570,10 +680,13 @@ Trial bootstrap/idempotency, quota races, upgrades with preserved records and ke
 admission, private discovery, cross-club credential isolation, 49/50-member benefit
 transitions, expiry, the floor after Basic expiry and the stopped membership mark,
 reconnect, credential rotation and deletion propagation, and the pass ledger,
-activation and the operator's `force` against a stubbed remote-signaling. Store-level
+activation, owner key recovery and the operator's `force` against a stubbed
+remote-signaling. Store-level
 crash and concurrency tests run on Node, as do the pass ledger's own tests: the
 transaction blocks and their rollback, the refund rule's worked examples and the
-whole-contract deletion statements. remote-signaling's reading of the stopped mark is
+whole-contract deletion statements, and the recovery's reissue block and its
+re-key loop (a club that fails midway, a rotation that wins meanwhile, a request held
+across 00:00 UTC). remote-signaling's reading of the stopped mark is
 tested only on its side, against a stubbed club; the two services have not been run
 together, neither for that mark nor for the pass, and no real store has answered the
 pass code. On Workers no test observes the `force_lowered` mark or the rollback of a

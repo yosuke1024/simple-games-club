@@ -170,6 +170,11 @@ export function appleProof(fields: {
   tid: string;
   environment?: string;
   appAccountToken?: string;
+  /**
+   * The payload's `signedDate`: milliseconds, or anything else to send a value the club cannot
+   * read; null leaves the key out. The service does not read it (the club's recovery does).
+   */
+  signedDate?: number | string | null;
 }): string {
   const payload: Record<string, unknown> = {
     originalTransactionId: fields.otid,
@@ -181,6 +186,8 @@ export function appleProof(fields: {
     inAppOwnershipType: 'PURCHASED',
     signedDate: 1_780_000_000_000,
   };
+  if (fields.signedDate === null) delete payload.signedDate;
+  else if (fields.signedDate !== undefined) payload.signedDate = fields.signedDate;
   if (fields.appAccountToken !== undefined) payload.appAccountToken = fields.appAccountToken;
   return [
     toBase64url(JSON.stringify({ alg: 'ES256', x5c: ['fake'] })),
