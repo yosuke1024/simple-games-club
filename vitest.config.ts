@@ -35,6 +35,7 @@ export default defineConfig({
             'test/members-store.test.ts',
             'test/managed-credentials-store.test.ts',
             'test/managed-sync.test.ts',
+            'test/managed-floor-registry.test.ts',
             'test/node-origin.test.ts',
             'test/api-drain.test.ts',
           ],

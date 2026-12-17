@@ -21,18 +21,21 @@ const CREDENTIAL_HEADER = 'X-Club-Managed-Owner-Key';
 const CREDENTIAL_VERSION_HEADER = 'X-Club-Managed-Owner-Version';
 const MAX_MEMBERS_HEADER = 'X-Club-Managed-Max-Members';
 
+/** The registry's clock in test mode only; otherwise, or when unreadable, the object's own. */
+function clock(env: Env, given: string | null): Date {
+  const date = given === null || !settingsFrom(env).testMode ? new Date() : new Date(given);
+  return Number.isFinite(date.getTime()) ? date : new Date();
+}
+
 function apiRequest(request: Request, env: Env): ApiRequest {
   const url = new URL(request.url);
-  const settings = settingsFrom(env);
-  const given = settings.testMode ? request.headers.get(TEST_NOW_HEADER) : null;
-  const date = given === null ? new Date() : new Date(given);
   return {
     method: request.method,
     url,
     header: (name) => request.headers.get(name) ?? undefined,
     clientIp: request.headers.get(CLIENT_IP_HEADER) ?? 'unknown',
     origin: request.headers.get(ORIGIN_HEADER) ?? url.origin,
-    now: Number.isFinite(date.getTime()) ? date : new Date(),
+    now: clock(env, request.headers.get(TEST_NOW_HEADER)),
     body: {
       contentLength: request.headers.get('content-length') ?? undefined,
       contentType: request.headers.get('content-type') ?? undefined,
@@ -103,6 +106,8 @@ export class ManagedDirectoryObject extends DurableObject<Env> {
         rekeyOwner: async (id, credential) => tenant(id).rekeyOwner(credential),
         authorizeOwner: async (id, token, credential) =>
           tenant(id).authorizeOwner(token, credential),
+        admits: async (id, requestId, now) =>
+          tenant(id).approvalAdmits(requestId, now.toISOString()),
         request: async (id, request, credential) => {
           const response = await tenant(id).fetch(fetchRequest(request, credential));
           return {
@@ -148,6 +153,10 @@ export class ManagedClubObject extends DurableObject<Env> {
   }
   authorizeOwner(token: string, credential: ManagedCredential): boolean {
     return this.tenant.authorizeOwner(token, credential);
+  }
+  /** `now` is read as a forwarded request's clock is, so it is the one the approval would use. */
+  approvalAdmits(requestId: string, now: string): boolean {
+    return this.tenant.approvalAdmits(requestId, clock(this.env, now));
   }
 
   override async fetch(request: Request): Promise<Response> {

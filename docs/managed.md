@@ -189,12 +189,50 @@ procedure: it is also needed to authenticate existing stored hashes.
 ### Expiry and data access
 
 Expiry hides clubs from the managed directory and blocks new clubs, joining,
-invite issuance, approvals, challenges, result submissions and album creation.
+invite issuance, approvals, challenges, result submissions and album creation with
+403 `subscription_inactive`, except for the floor of an expired Basic contract below.
 Existing members can still read and remove their records; owners can still inspect
 clubs, adjust settings, reject requests and remove members or albums. The contract
 holder cannot be removed by a delegated owner. Renewing re-enables usage without
 creating a new club. The client retains a bounded outbox while the subscription is
 inactive rather than spending all retry attempts.
+
+An expired Basic contract keeps what Trial allows on one club, its floor club: the
+holder's oldest ready club, or its oldest reserved club when none is ready. While the
+floor club has no more members than Trial's per-club limit, it keeps challenges, result
+submissions, album creation and its directory listing; below that limit it also accepts
+joins, invite issuance and approvals. Joins and approvals are judged by the club's own
+member count, read just before the club is asked; the other checks use the directory's
+cached count. At the limit, the directory asks the club, without changing anything, whether
+an owner's approval would add a member. One that would not (the request is already approved,
+rejected, expired or unknown, or its member was already written by an approval that was
+interrupted) is passed through and gets the club's own answer: a retried or interrupted
+approval is answered as approved, and any other gets the club's refusal. One that would add
+a member is refused 403 `subscription_inactive`. The directory itself applies the club's
+per-address join limit to joins at the
+floor club before it asks the club, so the eleventh attempt in a minute from one address is
+answered 429 by the directory. An approval at the floor club is checked against the club's
+owners before anything else, so what is said above about approvals applies only to an
+owner's; anyone else, or a request with no valid token, is answered 403
+`subscription_inactive` by the directory and the club is not asked; an owner's approvals
+there are counted by the directory at the club's per-member rate, so one over it in a
+minute is answered 429 by the directory. A
+holder with no club may create one, and a retry with its `clientId`
+resumes it; only the floor club may finish provisioning. Every other club of the
+holder, and the floor club above the limit, is blocked as described above; removing
+members down to the limit restores the floor club's records and listing. A Trial has
+no floor: a suspended Trial stays blocked.
+
+Online membership is answered whatever the contract's state. For a club that an
+expired Basic contract can no longer use (any club but the floor club, or the floor
+club whose cached member count is above the limit; like the record checks, the mark can
+lag until the next directory sync), a 200 answer of
+`POST /api/v1/online-membership/status` adds `"stopped": true` as the last key of its
+`club` object; the members are listed as before. No other answer is marked, including
+`GET /api/v1/online-membership`. A remote-signaling version that reads this mark
+refuses new matches in that club; until that version is deployed, the mark does not
+change play, and the two have not been run together (see Validation and deployment
+boundary).
 
 Expiry does not erase club data. Whole-contract deletion, retention after
 cancellation and the customer-facing cancellation flow are not implemented in this
@@ -230,8 +268,11 @@ No background owner polling is added. Existing bought ad removal remains indepen
 `pnpm test` runs the shared API contract against both Node and Workers, including
 Trial bootstrap/idempotency, quota races, upgrades with preserved records and keys,
 admission, private discovery, cross-club credential isolation, 49/50-member benefit
-transitions, expiry, reconnect, credential rotation and deletion propagation. Store-level
-crash and concurrency tests run on Node. `pnpm typecheck`, `pnpm lint` and
+transitions, expiry, the floor after Basic expiry and the stopped membership mark,
+reconnect, credential rotation and deletion propagation. Store-level crash and
+concurrency tests run on Node. remote-signaling's reading of the stopped mark is
+tested only on its side, against a stubbed club; the two services have not been run
+together. `pnpm typecheck`, `pnpm lint` and
 `pnpm format:check` cover the source. `pnpm build:worker` and `pnpm build:staging`
 are dry runs and do not deploy. CI performs both Worker builds.
 

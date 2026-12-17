@@ -43,6 +43,8 @@ export interface ManagedTransport {
   describe(clubId: string): Promise<ManagedMetadata>;
   rekeyOwner(clubId: string, credential: ManagedCredential): Promise<void>;
   authorizeOwner(clubId: string, token: string, credential: ManagedCredential): Promise<boolean>;
+  /** Whether approving `requestId` at `now` would add a member (`ManagedTenant.approvalAdmits`). */
+  admits(clubId: string, requestId: string, now: Date): Promise<boolean>;
   request(clubId: string, request: ApiRequest, credential: ManagedCredential): Promise<ApiResponse>;
 }
 
@@ -225,6 +227,24 @@ export class ManagedTenant {
   authorizeOwner(token: string, credential: ManagedCredential): boolean {
     this.ensureOwnerCredential(credential);
     return this.store.memberByTokenHash(hashToken(this.config.secret, token))?.role === 'owner';
+  }
+
+  /**
+   * True exactly when the approve route would write a member row for `requestId` at `now`:
+   * the request is pending and not expired at `now` (the route prunes with that clock
+   * first), and no row of any kind, revoked or not, holds its reserved member id (the
+   * lookup `approveRequest` makes after its INSERT, which an interrupted approval has
+   * already satisfied). Read-only: it prunes nothing and writes nothing. The member limit
+   * is the caller's to apply; the club's own one is not consulted.
+   */
+  approvalAdmits(requestId: string, now: Date): boolean {
+    const request = this.store.policy.requestById(requestId);
+    return (
+      request !== null &&
+      request.status === 'pending' &&
+      request.expiresAt > now.toISOString() &&
+      this.store.memberById(request.memberId) === null
+    );
   }
 
   handle(request: ApiRequest, credential: ManagedCredential): Promise<ApiResponse> {

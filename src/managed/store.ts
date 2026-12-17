@@ -1,5 +1,6 @@
 import type { Row, SqlDriver } from '../db/driver.js';
 import type { ClubSettings } from '../db/policy.js';
+import { FLOOR_MEMBERS } from './floor.js';
 import type { ManagedPlanId } from './plans.js';
 
 export interface ManagedOwner {
@@ -259,6 +260,7 @@ export class ManagedStore {
       }));
   }
 
+  /** An expired Basic holder stays listed only with its floor club (`floor.ts`) within the floor. */
   directory(
     after: string | null,
     now: string,
@@ -271,10 +273,14 @@ export class ManagedStore {
       `SELECT c.* FROM managed_clubs c
       JOIN managed_owners o ON o.id = c.owner_id
       WHERE c.listed = 1 AND c.status = 'ready' AND c.seq > ?
-        AND (o.valid_until IS NULL OR o.valid_until > ?)
+        AND (o.valid_until IS NULL OR o.valid_until > ?
+          OR (o.plan = 'basic' AND c.member_count <= ?
+            AND c.seq = (SELECT MIN(seq) FROM managed_clubs
+              WHERE owner_id = c.owner_id AND status = 'ready')))
       ORDER BY c.seq LIMIT 51`,
       cursor,
       now,
+      FLOOR_MEMBERS,
     );
     const clubs = rows.slice(0, 50).map(clubOf);
     return { clubs, nextCursor: rows.length > 50 ? clubs.at(-1)!.id : null };
