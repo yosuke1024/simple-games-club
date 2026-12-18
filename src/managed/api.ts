@@ -359,6 +359,21 @@ export function createManagedApi(options: {
         const path = request.url.pathname;
         const method = request.method;
 
+        // Older deployed browsers still have the owner forms. Restrict only the
+        // hosted web origins, never Capacitor, the directory, joins or existing keys.
+        // Origin distinguishes browser surfaces here, it is not proof of identity.
+        const source = request.header('origin');
+        const web = source && (source === origin || config.corsOrigins.includes(source));
+        if (
+          web &&
+          ((method === 'POST' &&
+            (path === `${MANAGED_PREFIX}/trial` || path === `${MANAGED_PREFIX}/clubs`)) ||
+            path === `${MANAGED_PREFIX}/passes` ||
+            path.startsWith(`${MANAGED_PREFIX}/passes/`))
+        ) {
+          throw forbidden('Use the app to create a club or manage a pass');
+        }
+
         // Validate against the registry before ever opening a tenant database. An arbitrary
         // URL cannot allocate a Durable Object or make a SQLite file.
         const tenantPath = MANAGED_CLUB_PATH.exec(path);

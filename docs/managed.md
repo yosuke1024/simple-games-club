@@ -131,6 +131,8 @@ implementation; its throughput has not been established for future MAX usage.
 
 ## Free Trial bootstrap
 
+The iOS and Android apps start a free owner account and create clubs. Browser users can join via an invitation or the directory and open existing clubs. Existing owner keys still work. The web build omits signup, creation and purchase operations. For previously distributed web bundles, managed hosting rejects these routes for its own browser origin and configured web origins. This is a UI restriction, not client authentication.
+
 `POST /api/v1/managed/trial` accepts an empty JSON object and
 `Authorization: Bearer <new owner key>`. Generate 32 cryptographically random bytes
 on the client and encode them as **64 lowercase hexadecimal characters**. Persist

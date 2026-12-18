@@ -51,13 +51,47 @@ async function makePublic(club: { path: string; token: string }, approvalRequire
 }
 
 beforeEach(async () => {
-  server = await startServer({ managed: true });
+  server = await startServer({ managed: true, corsOrigins: ['https://pixapps.ai'] });
 });
 afterEach(async () => {
   await server?.close();
 });
 
 describe('managed Trial', () => {
+  it('allows browser membership and existing owner access but rejects browser registration, creation and passes', async () => {
+    const headers = { Origin: 'https://pixapps.ai' };
+    const token = key();
+    expect((await server.api(`${ROOT}/trial`, { headers, token, body: {} })).status).toBe(403);
+    expect(
+      (
+        await server.api(`${ROOT}/trial`, {
+          headers: { Origin: 'capacitor://localhost' },
+          token,
+          body: {},
+        })
+      ).status,
+    ).toBe(201);
+    expect(
+      (
+        await server.api(`${ROOT}/clubs`, {
+          headers,
+          token,
+          body: { name: 'Friends', nickname: 'Host', clientId: 'first-club' },
+        })
+      ).status,
+    ).toBe(403);
+    expect((await server.api(`${ROOT}/passes`, { headers, token })).status).toBe(403);
+    expect((await server.api(`${ROOT}/passes/activate`, { headers, token, body: {} })).status).toBe(
+      403,
+    );
+    const club = await create(token);
+    await makePublic(club);
+    expect((await server.api(`${ROOT}/owner`, { headers, token })).status).toBe(200);
+    expect((await server.api(`${ROOT}/directory`, { headers })).status).toBe(200);
+    expect(
+      (await server.api(club.path + '/join', { headers, body: { nickname: 'Guest' } })).status,
+    ).toBe(201);
+  });
   it('bootstraps once from a client-held key and retries without losing the entitlement', async () => {
     const token = key();
     const replies = await Promise.all([
