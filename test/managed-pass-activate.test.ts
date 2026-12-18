@@ -336,6 +336,79 @@ describe('POST /passes/activate applies a purchase', () => {
     expect((await join('Eleventh')).status).toBe(201);
   });
 
+  it.each([7, 10, 29])(
+    'never applies an already expired week on day %i of annual grace',
+    async (days) => {
+      await start();
+      const who = await owner();
+      await buy(who, android(TOKEN));
+      const when = Date.parse('2027-09-09T09:00:00.000Z') + days * 86400000;
+      at(new Date(when).toISOString());
+      await buy(who, android(TOKEN_2), { impossibleProductId: 'club_pass_7d' });
+      const end = new Date(when + 7 * 86400000).toISOString();
+      expect(await ownerOf(who)).toMatchObject({ status: 'active', validUntil: end });
+      expect((await passes(who)).json.passes[1]).toMatchObject({
+        startsAt: new Date(when).toISOString(),
+        endsAt: end,
+      });
+    },
+  );
+  it.each([
+    ['club_pass_30d', 'club_pass_7d'],
+    ['club_pass_7d', 'club_pass_30d'],
+  ])('adds 37 paid days and preserves seven grace days for %s then %s', async (first, second) => {
+    await start();
+    const who = await owner();
+    await buy(who, android(TOKEN), { impossibleProductId: first });
+    server.clock.advance(1000);
+    await buy(who, android(TOKEN_2), { impossibleProductId: second });
+    expect(await ownerOf(who)).toMatchObject({
+      validUntil: '2026-10-16T09:00:00.000Z',
+      graceUntil: '2026-10-23T09:00:00.000Z',
+    });
+    expect((await activate(who, android(TOKEN_2))).json.result).toBe('already-applied');
+    expect((await passes(who)).json.owner).toMatchObject({
+      validUntil: '2026-10-16T09:00:00.000Z',
+      graceUntil: '2026-10-23T09:00:00.000Z',
+    });
+  });
+  it('keeps thirty days of grace for an annual pass topped up by a week', async () => {
+    await start();
+    const who = await owner();
+    await buy(who, android(TOKEN));
+    await buy(who, android(TOKEN_2), { impossibleProductId: 'club_pass_7d' });
+    expect(await ownerOf(who)).toMatchObject({
+      validUntil: '2027-09-16T09:00:00.000Z',
+      graceUntil: '2027-10-16T09:00:00.000Z',
+    });
+  });
+  it('keeps the longest grace while topping up before expiry, even after the original term is spent', async () => {
+    await start();
+    const who = await owner();
+    await buy(who, android(TOKEN));
+    await buy(who, android(TOKEN_2), { impossibleProductId: 'club_pass_7d' });
+    at('2027-09-10T09:00:00.000Z');
+    await buy(who, android(TOKEN_3), { impossibleProductId: 'club_pass_7d' });
+    expect(await ownerOf(who)).toMatchObject({
+      validUntil: '2027-09-23T09:00:00.000Z',
+      graceUntil: '2027-10-23T09:00:00.000Z',
+    });
+  });
+  it.each([0, 1])(
+    'resets grace for a pass bought %i days after the stacked expiry',
+    async (days) => {
+      await start();
+      const who = await owner();
+      await buy(who, android(TOKEN), { impossibleProductId: 'club_pass_30d' });
+      await buy(who, android(TOKEN_2), { impossibleProductId: 'club_pass_7d' });
+      at(new Date(Date.parse('2026-10-16T09:00:00.000Z') + days * 86400000).toISOString());
+      await buy(who, android(TOKEN_3), { impossibleProductId: 'club_pass_7d' });
+      expect(await ownerOf(who)).toMatchObject({
+        validUntil: '2026-10-23T09:00:00.000Z',
+        graceUntil: '2026-10-24T09:00:00.000Z',
+      });
+    },
+  );
   it('grants seven days once and starts the next term from expiry during the one-day grace', async () => {
     await start();
     const who = await owner();

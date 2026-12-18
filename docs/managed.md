@@ -253,7 +253,7 @@ holder cannot be removed by a delegated owner. Renewing re-enables usage without
 creating a new club. The client retains a bounded outbox while hosting is
 inactive rather than spending all retry attempts.
 
-A verified `club_pass_7d` grants seven days and keeps existing play open for 24 hours after expiry. A verified `club_pass_30d` keeps existing games and record submission open for seven days after expiry. A verified `club_pass_12m` does so for 30 days. Only the last applied period matching the current expiry supplies `owner.graceUntil`. The advertising benefit expires on time. New invitations, joins and club creation are subject to the free limits from expiry. After grace, members and history remain readable.
+A verified `club_pass_7d` grants seven days and keeps existing play open for 24 hours after expiry. A verified `club_pass_30d` keeps existing games and record submission open for seven days after expiry. A verified `club_pass_12m` does so for 30 days. While paid time is continuous, each purchase adds time and retains the longest grace (1, 7 or 30 days). A purchase verified at or after expiry resets grace to the new product. Backdating during grace never consumes an entire purchase: a week bought seven or more days into annual grace starts on verification. Revoked periods never grant grace. The advertising benefit expires on time. New invitations, joins and club creation are subject to the free limits from expiry. After grace, members and history remain readable.
 
 An expired Basic contract keeps what Trial allows on one club, its floor club: the
 holder's oldest ready club, or its oldest reserved club when none is ready. While the

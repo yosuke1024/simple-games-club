@@ -85,8 +85,8 @@ export type ApplyResult =
 
 /**
  * A verified `purchased` answer on this contract. Every return before the already-applied update
- * writes nothing. A new pass starts now for a Trial, and at the later of now and the current
- * expiry for Basic, so a top-up never overlaps the time already bought.
+ * writes nothing. Active top-ups and renewals during grace extend the previous expiry.
+ * A shorter purchase must never be entirely spent before it is verified.
  */
 export function applyBody(
   deps: PassBlockDeps,
@@ -112,16 +112,19 @@ export function applyBody(
     ledger.touchApplied(row.id, v.acknowledged, at);
     return { kind: 'already-applied' };
   }
-  const startsAt =
+  const endFrom = (start: string) =>
+    v.productId === SHORT_PASS || v.productId === WEEK_PASS
+      ? new Date(Date.parse(start) + (v.productId === WEEK_PASS ? 7 : 30) * DAY_MS).toISOString()
+      : addUtcMonths(start, 12);
+  // A weekly purchase on day seven or later of annual grace must grant time.
+  // Do not backdate a fully elapsed term, including the exact cutoff.
+  const extend =
     owner.plan === 'basic' &&
     owner.validUntil !== null &&
-    (owner.validUntil > at || (graceUntil(owner, ledger) ?? '') > at)
-      ? owner.validUntil
-      : at;
-  const endsAt =
-    v.productId === SHORT_PASS || v.productId === WEEK_PASS
-      ? new Date(Date.parse(startsAt) + (v.productId === WEEK_PASS ? 7 : 30) * DAY_MS).toISOString()
-      : addUtcMonths(startsAt, 12);
+    (owner.validUntil > at ||
+      ((graceUntil(owner, ledger) ?? '') > at && endFrom(owner.validUntil) > at));
+  const startsAt = extend ? owner.validUntil! : at;
+  const endsAt = endFrom(startsAt);
   ledger.insertApplied({
     id: v.id,
     ownerId: owner.id,

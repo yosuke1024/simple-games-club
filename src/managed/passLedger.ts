@@ -35,6 +35,7 @@ CREATE TABLE IF NOT EXISTS managed_passes (
          AND (owner_id IS NULL OR reference_sealed IS NOT NULL)))
 );
 CREATE INDEX IF NOT EXISTS managed_passes_owner ON managed_passes(owner_id, starts_at);
+CREATE INDEX IF NOT EXISTS managed_passes_expiry ON managed_passes(owner_id, ends_at) WHERE state='applied';
 CREATE INDEX IF NOT EXISTS managed_passes_due ON managed_passes(owner_id, next_check) WHERE next_check IS NOT NULL;
 CREATE INDEX IF NOT EXISTS managed_passes_order ON managed_passes(order_key) WHERE order_key IS NOT NULL;
 
@@ -240,16 +241,29 @@ export class PassLedger {
     );
   }
 
-  // Only the unrevoked purchase ending at this exact boundary sets the grace period.
-  // Operator cutoffs and early refunds do not create or renew a grace period.
-  endingProduct(ownerId: string, until: string): string | null {
-    const row = this.db.get(
-      `SELECT product_id FROM managed_passes
-       WHERE owner_id = ? AND state = 'applied' AND ends_at = ? LIMIT 1`,
-      ownerId,
-      until,
-    );
-    return row ? String(row.product_id) : null;
+  /**
+   * Follow the unbroken chain back from the current paid end. A top-up was
+   * verified before its period started. A first purchase or a renewal verified
+   * at/after expiry starts a new chain, even when backdated during grace.
+   * Only unrevoked, contiguous periods count. Operator cutoffs never create time.
+   */
+  graceProducts(ownerId: string, until: string): string[] {
+    return this.db
+      .all(
+        `WITH RECURSIVE chain(product_id, starts_at, applied_at) AS (
+         SELECT product_id, starts_at, applied_at FROM managed_passes
+          WHERE owner_id=? AND state='applied' AND ends_at=?
+         UNION
+         SELECT p.product_id, p.starts_at, p.applied_at
+           FROM chain AS c JOIN managed_passes AS p ON p.ends_at=c.starts_at
+          WHERE p.owner_id=? AND p.state='applied' AND p.starts_at<p.ends_at
+            AND c.applied_at<c.starts_at
+       ) SELECT DISTINCT product_id FROM chain`,
+        ownerId,
+        until,
+        ownerId,
+      )
+      .map((row) => String(row.product_id));
   }
 
   /** The input of the refund arithmetic, in its order. */

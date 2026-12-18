@@ -46,8 +46,13 @@ export function markStopped(text: string): string {
 
 export function graceUntil(owner: ManagedOwner, ledger?: PassLedger): string | null {
   if (owner.plan !== 'basic' || !owner.validUntil || !ledger) return null;
-  const product = ledger.endingProduct(owner.id, owner.validUntil);
-  const days =
-    product === WEEK_PASS ? 1 : product === SHORT_PASS ? 7 : product === ANNUAL_PASS ? 30 : 0;
+  const products = ledger.graceProducts(owner.id, owner.validUntil);
+  const days = products.includes(ANNUAL_PASS)
+    ? 30
+    : products.includes(SHORT_PASS)
+      ? 7
+      : products.includes(WEEK_PASS)
+        ? 1
+        : 0;
   return days ? new Date(Date.parse(owner.validUntil) + days * DAY_MS).toISOString() : null;
 }
