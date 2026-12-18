@@ -9,11 +9,15 @@ import type { ApiRequest, ApiResponse } from '../http/api.js';
 import type { JsonObject } from '../http/body.js';
 import { ApiError, forbidden, invalidRequest, notFound, rateLimited } from '../http/errors.js';
 import type { ManagedConfig } from './api.js';
-import { active } from './floor.js';
+import { active, graceUntil } from './floor.js';
 import {
   ACTIVATE_PER_DAY,
   ACTIVATE_PER_HOUR,
   addUtcMonths,
+  DAY_MS,
+  SHORT_PASS,
+  ANNUAL_PASS,
+  passProducts,
   addressKey,
   candidateId,
   dayOf,
@@ -108,10 +112,15 @@ export function applyBody(
     return { kind: 'already-applied' };
   }
   const startsAt =
-    owner.plan === 'basic' && owner.validUntil !== null && owner.validUntil > at
+    owner.plan === 'basic' &&
+    owner.validUntil !== null &&
+    (owner.validUntil > at || (graceUntil(owner, ledger) ?? '') > at)
       ? owner.validUntil
       : at;
-  const endsAt = addUtcMonths(startsAt, 12);
+  const endsAt =
+    v.productId === SHORT_PASS
+      ? new Date(Date.parse(startsAt) + 30 * DAY_MS).toISOString()
+      : addUtcMonths(startsAt, 12);
   ledger.insertApplied({
     id: v.id,
     ownerId: owner.id,
@@ -498,6 +507,11 @@ export function getPasses(ctx: PassContext): ApiResponse {
     sales: settings.sales,
     purchasable,
     products: { ios: settings.products.ios, android: settings.products.android },
+    ...(ctx.request.header('accept')?.includes('sg=2') &&
+    settings.products.ios === ANNUAL_PASS &&
+    settings.products.android === ANNUAL_PASS
+      ? { shortProducts: { ios: SHORT_PASS, android: SHORT_PASS } }
+      : {}),
     binding,
     passes: passes(),
     owner: ctx.ownerShape(owner),
@@ -542,8 +556,10 @@ async function lightPath(
   const { ledger } = ctx;
   if (proof.platform === 'android') {
     const rows = (['production', 'test'] as const)
-      .map((environment) =>
-        ledger.pass(candidateId('android', environment, products.android, proof.purchaseToken)),
+      .flatMap((environment) =>
+        passProducts(products.android).map((product) =>
+          ledger.pass(candidateId('android', environment, product, proof.purchaseToken)),
+        ),
       )
       .filter((row): row is PassRow => row !== null);
     if (rows.some((row) => row.state === 'revoked')) throw passRevoked();
@@ -553,14 +569,14 @@ async function lightPath(
     if (rows.length > 0) throw boundElsewhere(true);
     return null;
   }
-  const id = candidateId(
-    'ios',
-    proof.apple.environment,
-    products.ios,
-    proof.apple.originalTransactionId,
-  );
-  const row = ledger.pass(id);
-  if (row === null || row.ownerId !== owner.id) return null;
+  const row = passProducts(products.ios)
+    .map((product) =>
+      ledger.pass(
+        candidateId('ios', proof.apple.environment, product, proof.apple.originalTransactionId),
+      ),
+    )
+    .find((item) => item !== null && item.ownerId === owner.id);
+  if (!row) return null;
   if (row.state === 'revoked') throw passRevoked();
   const result = await compareTransaction(
     ctx,
@@ -753,8 +769,10 @@ function recoverTarget(
     return ownerId;
   }
   const rows = (['production', 'test'] as const)
-    .map((environment) =>
-      ledger.pass(candidateId('android', environment, products.android, proof.purchaseToken)),
+    .flatMap((environment) =>
+      passProducts(products.android).map((product) =>
+        ledger.pass(candidateId('android', environment, product, proof.purchaseToken)),
+      ),
     )
     .filter((row): row is PassRow => row !== null);
   if (rows.some((row) => row.state === 'revoked')) throw passRevoked();
@@ -1017,7 +1035,7 @@ async function recheckEffect(deps: RecheckTaskDeps, row: PassRow): Promise<Reche
     },
     {
       platform: row.platform,
-      productId: settings.products[row.platform],
+      productId: row.productId,
       reference,
       id: row.id,
       environment: row.environment,
@@ -1295,8 +1313,10 @@ export async function adminPassLookup(ctx: PassContext): Promise<ApiResponse> {
   // Both environments: the operator asks about a purchase, not about where it was bought.
   const byReference = (platform: PassPlatform, reference: string): PassRow[] =>
     (['production', 'test'] as const)
-      .map((environment) =>
-        ledger.pass(candidateId(platform, environment, settings.products[platform], reference)),
+      .flatMap((environment) =>
+        passProducts(settings.products[platform]).map((product) =>
+          ledger.pass(candidateId(platform, environment, product, reference)),
+        ),
       )
       .filter((row): row is PassRow => row !== null);
   let rows: PassRow[];

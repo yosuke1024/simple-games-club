@@ -54,7 +54,7 @@ describe('managed hosting', () => {
   it('defines Trial and Basic capacities while future plans stay unavailable, with no invented prices', async () => {
     const plans = await server.api(`${ROOT}/plans`);
     expect(plans.json.plans).toEqual([
-      { id: 'trial', maxMembersPerClub: 5, maxClubs: 1, available: true },
+      { id: 'trial', maxMembersPerClub: 10, maxClubs: 1, available: true },
       { id: 'basic', maxMembersPerClub: 50, maxClubs: 3, available: true },
       { id: 'plus', maxMembersPerClub: 100, maxClubs: 5, available: false },
       { id: 'max', maxMembersPerClub: null, maxClubs: 100, available: false },
@@ -256,8 +256,8 @@ describe('managed hosting', () => {
       token: club.token,
       body: { visibility: 'public' },
     });
-    // Six members: over the free floor an expired Basic keeps (managed-floor.test.ts).
-    for (let i = 0; i < 5; i++) {
+    // Eleven members: over the free floor an expired Basic keeps (managed-floor.test.ts).
+    for (let i = 0; i < 10; i++) {
       const joined = await server.api(`${club.path}/join`, {
         body: { nickname: `Member${i}` },
         headers: { 'X-Forwarded-For': `203.0.113.${i + 1}` },

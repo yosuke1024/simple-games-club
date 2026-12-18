@@ -293,12 +293,12 @@ describe('an approval at the floor club member limit', () => {
   const approveCall = (segment: string) => `POST ${FLOOR} /api/v1/join-requests/${segment}/approve`;
   const atLimit = () => {
     const h = harness(EXPIRED);
-    h.reserve(FLOOR, true, 5);
+    h.reserve(FLOOR, true, 10);
     return h;
   };
 
   it('asks the club once whether the approval would add a member, then forwards a no', async () => {
-    for (const members of [5, 6]) {
+    for (const members of [10, 11]) {
       const h = harness(EXPIRED);
       h.reserve(FLOOR, true, members);
       h.admission.reply = false;
@@ -311,7 +311,7 @@ describe('an approval at the floor club member limit', () => {
   });
 
   it('refuses an approval that would add a member, forwarding nothing', async () => {
-    for (const members of [5, 6]) {
+    for (const members of [10, 11]) {
       const h = harness(EXPIRED);
       h.reserve(FLOOR, true, members);
       h.admission.reply = true;
@@ -360,7 +360,7 @@ describe('an approval at the floor club member limit', () => {
     expect(h.calls).toEqual([]);
 
     const below = harness(EXPIRED);
-    below.reserve(FLOOR, true, 4);
+    below.reserve(FLOOR, true, 9);
     below.admission.reply = new Error('must not be asked');
     expect((await below.approve(FLOOR, 'jr_fakedone000')).status).toBe(200);
     expect(below.admits).toEqual([]);
@@ -385,7 +385,7 @@ describe("the floor's join limit and owner check, before the club is asked", () 
 
   it('answers the eleventh join from one address 429 without asking the club', async () => {
     const h = harness(EXPIRED);
-    h.reserve(FLOOR, true, 5);
+    h.reserve(FLOOR, true, 10);
     h.reserve(OTHER, true, 1);
     for (let attempt = 1; attempt <= 10; attempt += 1) {
       const refused = await h.join(FLOOR, from('198.51.100.1'));
@@ -429,8 +429,8 @@ describe("the floor's join limit and owner check, before the club is asked", () 
       validUntil: EXPIRED,
       credentialVersion: 1,
     });
-    h.reserve(FLOOR, true, 5);
-    h.reserve('c_floorsecond1', true, 5, 'o_floor0000002');
+    h.reserve(FLOOR, true, 10);
+    h.reserve('c_floorsecond1', true, 10, 'o_floor0000002');
     for (let attempt = 0; attempt < 10; attempt += 1) await h.join(FLOOR, from('198.51.100.1'));
     expect((await h.join(FLOOR, from('198.51.100.1'))).status).toBe(429);
     const second = await h.join('c_floorsecond1', from('198.51.100.1'));
@@ -441,7 +441,7 @@ describe("the floor's join limit and owner check, before the club is asked", () 
 
   it("does not count the floor club's other requests", async () => {
     const h = harness(EXPIRED);
-    h.reserve(FLOOR, true, 4);
+    h.reserve(FLOOR, true, 9);
     for (let attempt = 1; attempt <= 70; attempt += 1) {
       expect((await h.record(FLOOR)).status, `record ${attempt}`).toBe(200);
     }
@@ -451,7 +451,7 @@ describe("the floor's join limit and owner check, before the club is asked", () 
 
   it("leaves a valid Basic contract's joins to the club", async () => {
     const h = harness(VALID);
-    h.reserve(FLOOR, true, 5);
+    h.reserve(FLOOR, true, 10);
     for (let attempt = 1; attempt <= 11; attempt += 1) {
       expect((await h.join(FLOOR, from('198.51.100.1'))).status, `join ${attempt}`).toBe(200);
     }
@@ -459,7 +459,7 @@ describe("the floor's join limit and owner check, before the club is asked", () 
   });
 
   it('refuses an approval without a token, asking the club nothing', async () => {
-    for (const members of [4, 5]) {
+    for (const members of [9, 10]) {
       const h = harness(EXPIRED);
       h.reserve(FLOOR, true, members);
       for (const authorization of [undefined, 'Basic owner-token', 'Bearer ']) {
@@ -474,7 +474,7 @@ describe("the floor's join limit and owner check, before the club is asked", () 
   });
 
   it('refuses an approval by anyone but an owner after one owner check', async () => {
-    for (const members of [4, 5]) {
+    for (const members of [9, 10]) {
       const h = harness(EXPIRED);
       h.reserve(FLOOR, true, members);
       const response = await h.approve(
@@ -494,7 +494,7 @@ describe("the floor's join limit and owner check, before the club is asked", () 
   it("counts an owner's approvals at the club's member rate, apart from joins", async () => {
     const approval = `POST ${FLOOR} /api/v1/join-requests/jr_fakedone000/approve`;
     const h = harness(EXPIRED);
-    h.reserve(FLOOR, true, 4);
+    h.reserve(FLOOR, true, 9);
     for (let attempt = 1; attempt <= 60; attempt += 1) {
       const response = await h.approve(FLOOR, 'jr_fakedone000', '', from('198.51.100.1'));
       expect(response.status, `approval ${attempt}`).toBe(200);
@@ -513,7 +513,7 @@ describe("the floor's join limit and owner check, before the club is asked", () 
 
     // Spent joins do not limit approvals.
     const g = harness(EXPIRED);
-    g.reserve(FLOOR, true, 4);
+    g.reserve(FLOOR, true, 9);
     for (let attempt = 1; attempt <= 10; attempt += 1) {
       expect((await g.join(FLOOR, from('198.51.100.1'))).status, `join ${attempt}`).toBe(200);
     }
@@ -527,7 +527,7 @@ describe("the floor's join limit and owner check, before the club is asked", () 
 
   it("answers an owner's sixty-first approval in a minute 429 before asking the club", async () => {
     const h = harness(EXPIRED);
-    h.reserve(FLOOR, true, 5);
+    h.reserve(FLOOR, true, 10);
     h.admission.reply = true;
     for (let attempt = 1; attempt <= 60; attempt += 1) {
       const response = await h.approve(FLOOR, 'jr_fakepending');
@@ -558,7 +558,7 @@ describe("the floor's join limit and owner check, before the club is asked", () 
 
   it('never counts an approval by anyone but an owner', async () => {
     const h = harness(EXPIRED);
-    h.reserve(FLOOR, true, 5);
+    h.reserve(FLOOR, true, 10);
     for (let attempt = 1; attempt <= 61; attempt += 1) {
       const response = await h.approve(
         FLOOR,
@@ -587,8 +587,8 @@ describe("the floor's join limit and owner check, before the club is asked", () 
       validUntil: EXPIRED,
       credentialVersion: 1,
     });
-    h.reserve(FLOOR, true, 4);
-    h.reserve('c_floorsecond1', true, 4, 'o_floor0000002');
+    h.reserve(FLOOR, true, 9);
+    h.reserve('c_floorsecond1', true, 9, 'o_floor0000002');
     h.ownerTokens.add('fake-second-owner-token');
     for (let attempt = 0; attempt < 60; attempt += 1) await h.approve(FLOOR, 'jr_fakedone000');
     expect((await h.approve(FLOOR, 'jr_fakedone000')).status).toBe(429);
@@ -611,7 +611,7 @@ describe("the floor's join limit and owner check, before the club is asked", () 
 
   it("leaves a valid Basic contract's approvals to the club, unchecked here", async () => {
     const h = harness(VALID);
-    h.reserve(FLOOR, true, 5);
+    h.reserve(FLOOR, true, 10);
     expect((await h.approve(FLOOR, 'jr_fakedone000')).status).toBe(200);
     const anonymous = await h.approve(FLOOR, 'jr_fakedone000', '', bearer(undefined));
     expect(anonymous.status).toBe(200);
@@ -623,7 +623,7 @@ describe("the floor's join limit and owner check, before the club is asked", () 
 
   it("does not count a valid Basic contract's approvals", async () => {
     const h = harness(VALID);
-    h.reserve(FLOOR, true, 5);
+    h.reserve(FLOOR, true, 10);
     for (let attempt = 1; attempt <= 61; attempt += 1) {
       expect((await h.approve(FLOOR, 'jr_fakedone000')).status, `approval ${attempt}`).toBe(200);
     }
@@ -769,26 +769,24 @@ describe('an approval at the floor club member limit, against a real club', () =
     };
   }
 
-  it('completes an interrupted approval at five members and still refuses a new one', async () => {
+  it('completes an interrupted approval at ten members and still refuses a new one', async () => {
     const c = realClub();
-    c.member();
-    c.member();
-    c.member();
+    for (let i = 0; i < 8; i++) c.member();
     const stopped = c.interrupted('jr_fakestopped');
     c.pending('jr_fakepending');
-    expect(c.store.countActive()).toBe(5);
+    expect(c.store.countActive()).toBe(10);
     c.sync();
 
     const retried = await c.approve('jr_fakestopped');
     expect(retried.status).toBe(200);
     expect(JSON.parse(retried.body!).status).toBe('approved');
-    expect(c.store.countActive()).toBe(5);
+    expect(c.store.countActive()).toBe(10);
     expect(c.store.policy.requestById(stopped.id)!.status).toBe('approved');
 
     const refusedNew = await c.approve('jr_fakepending');
     expect(refusedNew.status).toBe(403);
     expect(code(refusedNew)).toBe('subscription_inactive');
-    expect(c.store.countActive()).toBe(5);
+    expect(c.store.countActive()).toBe(10);
     expect(c.store.policy.requestById('jr_fakepending')!.status).toBe('pending');
     expect(c.asked).toEqual(['jr_fakestopped', 'jr_fakepending']);
   });
@@ -797,28 +795,28 @@ describe('an approval at the floor club member limit, against a real club', () =
     const c = realClub();
     const stopped = c.interrupted('jr_fakestopped');
     c.store.revokeMember(stopped.memberId, NOW.toISOString());
-    for (let i = 0; i < 4; i += 1) c.member();
-    expect(c.store.countActive()).toBe(5);
+    for (let i = 0; i < 9; i += 1) c.member();
+    expect(c.store.countActive()).toBe(10);
     c.sync();
 
     const retried = await c.approve('jr_fakestopped');
     expect(retried.status).toBe(200);
     expect(JSON.parse(retried.body!).status).toBe('approved');
-    expect(c.store.countActive()).toBe(5);
+    expect(c.store.countActive()).toBe(10);
     expect(c.store.memberById(stopped.memberId)!.revokedAt).not.toBeNull();
     expect(c.asked).toEqual(['jr_fakestopped']);
   });
 
   it("passes through a request that has expired by the request's clock", async () => {
     const c = realClub();
-    for (let i = 0; i < 4; i += 1) c.member();
+    for (let i = 0; i < 9; i += 1) c.member();
     c.pending('jr_fakeexpired', NOW.toISOString());
     c.sync();
 
     const late = await c.approve('jr_fakeexpired');
     expect(late.status).toBe(409);
     expect(code(late)).toBe('request_decided');
-    expect(c.store.countActive()).toBe(5);
+    expect(c.store.countActive()).toBe(10);
     expect(c.store.memberById('m_for_jr_fakeexpired')).toBeNull();
     expect(c.asked).toEqual(['jr_fakeexpired']);
   });

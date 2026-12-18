@@ -44,6 +44,7 @@ export type PassVerifierRequest =
  * A proof's id is recomputed from the answer's environment and `idReference` (the Apple
  * `originalTransactionId` or the token); a re-check's id and environment are the row's.
  */
+import { passProducts } from './pass.js';
 export type VerifierExpectation = {
   platform: PassPlatform;
   /** The configured product of `platform`. */
@@ -237,10 +238,12 @@ export async function callVerifier(
     );
     if (!isObject(value)) return { kind: 'transport' };
     if (response.status === 200) {
-      if (typeof value.productId === 'string' && value.productId !== expected.productId) {
-        return { kind: 'product' };
-      }
-      const answer = strictAnswer(value, expected);
+      // A proof is identified by the store. A recheck must still match the exact ledger SKU.
+      const products =
+        'idReference' in expected ? passProducts(expected.productId) : [expected.productId];
+      if (typeof value.productId !== 'string') return { kind: 'transport' };
+      if (!products.includes(value.productId)) return { kind: 'product' };
+      const answer = strictAnswer(value, { ...expected, productId: value.productId });
       return answer === null ? { kind: 'transport' } : { kind: 'answer', v: answer };
     }
     const code = value.error;

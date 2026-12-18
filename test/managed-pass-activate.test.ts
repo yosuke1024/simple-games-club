@@ -77,7 +77,8 @@ async function owner(
   return { id: reply.json.owner.id, token: reply.json.ownerToken };
 }
 
-const passes = (who: Owner): Promise<Reply> => server.api(`${ROOT}/passes`, { token: who.token });
+const passes = (who: Owner): Promise<Reply> =>
+  server.api(`${ROOT}/passes`, { token: who.token, headers: { Accept: 'application/json; sg=2' } });
 
 async function bindingOf(who: Owner): Promise<string> {
   const reply = await passes(who);
@@ -204,6 +205,7 @@ describe('GET /passes', () => {
       sales: 'open',
       purchasable: true,
       products: { ios: PRODUCT, android: PRODUCT },
+      shortProducts: { ios: 'club_pass_30d', android: 'club_pass_30d' },
       binding: expect.stringMatching(UUID),
       passes: [],
       owner: { id: who.id, plan: 'trial', validUntil: null, status: 'active' },
@@ -231,6 +233,7 @@ describe('GET /passes', () => {
       id: who.id,
       plan: 'basic',
       validUntil: end,
+      graceUntil: '2027-10-09T09:00:00.000Z',
       status: 'active',
     });
   });
@@ -308,8 +311,8 @@ describe('POST /passes/activate applies a purchase', () => {
         body: { nickname },
         headers: { 'X-Forwarded-For': freshAddress() },
       });
-    for (let i = 0; i < 4; i += 1) expect((await join(`Friend${i}`)).status).toBe(201);
-    expectError(await join('Sixth'), 409, 'too_many_members');
+    for (let i = 0; i < 9; i += 1) expect((await join(`Friend${i}`)).status).toBe(201);
+    expectError(await join('Eleventh'), 409, 'too_many_members');
 
     const reply = await buy(who, android(TOKEN));
     expect(reply.json).toMatchObject({
@@ -322,14 +325,72 @@ describe('POST /passes/activate applies a purchase', () => {
         status: 'active',
       },
       limits: { maxClubs: 3, maxMembersPerClub: 50 },
-      benefits: { adRemoval: { requiredMembers: 50, memberCount: 5 } },
+      benefits: { adRemoval: { requiredMembers: 50, memberCount: 10 } },
     });
     expect(reply.json.clubs).toHaveLength(1);
     expect(reply.headers.get('cache-control')).toBe('no-store');
     expect(stub.calls).toEqual([
       { v: 1, kind: 'activate', proof: { platform: 'android', purchaseToken: TOKEN } },
     ]);
-    expect((await join('Sixth')).status).toBe(201);
+    expect((await join('Eleventh')).status).toBe(201);
+  });
+
+  it('grants exactly 30 days, keeps existing games for seven days and stops the second club at the cutoff', async () => {
+    await start();
+    const who = await owner();
+    await buy(who, android(TOKEN), { impossibleProductId: 'club_pass_30d' });
+    expect(await ownerOf(who)).toMatchObject({
+      validUntil: '2026-10-09T09:00:00.000Z',
+      graceUntil: '2026-10-16T09:00:00.000Z',
+    });
+    const create = (n: number) =>
+      server.api(`${ROOT}/clubs`, {
+        token: who.token,
+        body: { name: 'Friends' + n, nickname: 'Host', clientId: 'pass-club-' + n },
+      });
+    expect((await create(1)).status).toBe(201);
+    const other = await create(2);
+    const path = `/clubs/${other.json.club.id}/api/v1`;
+    const token = other.json.memberToken;
+    at('2026-10-16T08:59:59.999Z');
+    const post = () =>
+      server.api(path + '/rankings/results', {
+        token,
+        body: {
+          gameId: 'sudoku',
+          contractVersion: 1,
+          paramsKey: 'easy',
+          params: { difficulty: 'easy' },
+          seed: 's1',
+          boardDigest: 'sd1:9f3a1c07',
+          outcome: 'completed',
+          facts: { elapsedSeconds: 100 },
+        },
+      });
+    expect((await post()).status).toBe(201);
+    expect((await server.api(path + '/join', { body: { nickname: 'Extra' } })).status).toBe(403);
+    expect((await create(3)).status).toBe(403);
+    at('2026-10-16T09:00:00.000Z');
+    expect((await post()).status).toBe(403);
+    await buy(who, android(TOKEN_2), { impossibleProductId: 'club_pass_30d' });
+    expect(await ownerOf(who)).toMatchObject({ validUntil: '2026-11-15T09:00:00.000Z' });
+  });
+  it('starts renewals in grace at expiry and uses the last term for the next grace', async () => {
+    await start();
+    const who = await owner();
+    await buy(who, android(TOKEN), { impossibleProductId: 'club_pass_30d' });
+    at('2026-10-15T09:00:00.000Z');
+    await buy(who, android(TOKEN_2));
+    expect(await ownerOf(who)).toMatchObject({
+      validUntil: '2027-10-09T09:00:00.000Z',
+      graceUntil: '2027-11-08T09:00:00.000Z',
+    });
+    at('2027-11-07T09:00:00.000Z');
+    await buy(who, android(TOKEN_3), { impossibleProductId: 'club_pass_30d' });
+    expect(await ownerOf(who)).toMatchObject({
+      validUntil: '2027-11-08T09:00:00.000Z',
+      graceUntil: '2027-11-15T09:00:00.000Z',
+    });
   });
 
   it('stacks a second purchase after the first, and starts one after expiry from now', async () => {

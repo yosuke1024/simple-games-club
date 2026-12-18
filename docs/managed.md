@@ -10,7 +10,7 @@ client changes are required to expose the managed flows.
 
 | Plan  | Active members per club, including the owner | Clubs per owner | Provisionable              |
 | ----- | -------------------------------------------- | --------------- | -------------------------- |
-| Trial | 5                                            | 1               | Yes; free self-service     |
+| Trial | 10                                           | 1               | Yes; free self-service     |
 | Basic | 50                                           | 3               | Yes                        |
 | Plus  | 100                                          | 5               | No; future definition only |
 | MAX   | Unlimited                                    | 100             | No; future definition only |
@@ -178,7 +178,7 @@ received; refunds are found by re-checks.
 Trial uses `validUntil: null` for no expiration; operators may set a timestamp to
 suspend it. Basic requires an ISO timestamp. Upgrade an existing Trial with
 `{plan: "basic", validUntil: <ISO timestamp>}`. Registry-supplied capacity changes
-existing clubs from five to 50 members without rotating their credentials.
+existing clubs from ten to 50 members without rotating their credentials.
 Capacity persists across tenant restarts and cannot be overridden by public
 headers or rolled back by an older in-flight Trial request. Basic-to-Trial
 downgrades return 409 `plan_unavailable`; Plus/MAX remain unavailable.
@@ -251,6 +251,8 @@ holder cannot be removed by a delegated owner. Renewing re-enables usage without
 creating a new club. The client retains a bounded outbox while hosting is
 inactive rather than spending all retry attempts.
 
+A verified `club_pass_30d` keeps existing games and record submission open for seven days after expiry. A verified `club_pass_12m` does so for 30 days. Only the last applied period matching the current expiry supplies `owner.graceUntil`. The advertising benefit expires on time. New invitations, joins and club creation are subject to the free limits from expiry. After grace, members and history remain readable.
+
 An expired Basic contract keeps what Trial allows on one club, its floor club: the
 holder's oldest ready club, or its oldest reserved club when none is ready. While the
 floor club has no more members than Trial's per-club limit, it keeps challenges, result
@@ -320,6 +322,8 @@ and clears it on invalid credentials, key replacement/forgetting or local reset.
 No background owner polling is added. Existing bought ad removal remains independent.
 
 ## 12-month pass
+
+The same verifier and ledger support the non-renewing 30-day pass. With the standard annual product settings and `Accept: application/json; sg=2`, the service returns both `products` (annual) and `shortProducts` (30-day). Both grant the same Basic capacity. Only store-verified product IDs set the period. Older clients still receive a 5-seat legacy Free card with its count capped for their strict parser. Membership and actual free capacity are ten including the owner.
 
 `wrangler.toml` and `wrangler.staging.toml` bind `PASS_VERIFIER` to remote-signaling
 and set the non-secret pass variables; the pass is enabled on a deployment only once
@@ -392,9 +396,7 @@ other value, or a contract that has no saved binding yet, is 409
 | 500    | `internal_error`                                            | Unexpected failure; the purchase may already be applied (the 200 answer is read from each club after the write). The app neither acknowledges nor consumes and offers to try again; if it was applied, sending it again answers `already-applied` |
 | 503    | `pass_verification_unavailable`                             | A deployment day cap or unpaid share is used up; remote-signaling failed, timed out (25 s), answered malformed or about another product; see the log lines below                                                                                  |
 
-A new pass starts at the request's time for a Trial (suspended or not) or an expired
-Basic contract, and at the current expiry for an active Basic one. It ends 12
-calendar months later in UTC (a start on 29 February ends on 28 February). The
+A renewal starts at the current expiry while active or in grace. Otherwise the new pass starts at verification. The short pass covers exactly 30 days and the annual pass covers 12 calendar months in UTC (a start on 29 February ends on 28 February). The
 contract becomes Basic with that expiry; clubs, members and keys are unchanged. One
 purchase extends one contract once.
 

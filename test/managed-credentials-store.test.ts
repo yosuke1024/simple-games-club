@@ -94,12 +94,12 @@ describe('managed owner credential recovery', () => {
   it('upgrades capacity independently of keys and never rolls it back on delayed requests or restart', async () => {
     const db = database();
     const tenant = new ManagedTenant(db.driver, config);
-    const trial = { ...credential(1), maxMembers: 5 };
+    const trial = { ...credential(1), maxMembers: 10 };
     const session = tenant.initialize({
       club,
       memberToken: trial.memberToken,
       credentialVersion: 1,
-      maxMembers: 5,
+      maxMembers: 10,
     });
     const store = new Store(db.driver);
     store.policy.saveSettings({
@@ -107,7 +107,7 @@ describe('managed owner credential recovery', () => {
       approvalRequired: false,
       allowedGameIds: null,
     });
-    for (let i = 0; i < 4; i++) {
+    for (let i = 0; i < 9; i++) {
       store.createMember(`m_guest${i}`, 'Guest', 'member', `guest-hash-${i}`, NOW.toISOString());
     }
     const join = () => request('/api/v1/join', undefined, { nickname: 'Another' });
@@ -118,7 +118,7 @@ describe('managed owner credential recovery', () => {
     expect((await tenant.handle(join(), trial)).status).toBe(201);
     const restarted = new ManagedTenant(db.driver, config);
     expect((await restarted.handle(join(), trial)).status).toBe(201);
-    expect(restarted.describe().memberCount).toBe(7);
+    expect(restarted.describe().memberCount).toBe(12);
     expect(() => restarted.connect({ ...basic, maxMembers: 1000 })).toThrow(
       'invalid managed member limit',
     );

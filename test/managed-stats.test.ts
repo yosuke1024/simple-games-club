@@ -103,7 +103,7 @@ describe('managed operator statistics', () => {
           ownerActive: true,
           createdAt: START.toISOString(),
           memberCount: 2,
-          maxMembers: 5,
+          maxMembers: 10,
           atCapacity: false,
           visibility: 'private',
           approvalRequired: false,
@@ -116,12 +116,12 @@ describe('managed operator statistics', () => {
     expect(reply.text).not.toContain('trial_');
     expect(reply.text).not.toContain(club.token);
 
-    // Fill the Trial's five seats, holder included.
-    for (let n = 1; n <= 3; n++) await join(club, n);
+    // Fill the Trial's ten seats, holder included.
+    for (let n = 1; n <= 8; n++) await join(club, n);
     reply = await stats();
     expect(reply.json.perClub[0]).toMatchObject({
-      memberCount: 5,
-      maxMembers: 5,
+      memberCount: 10,
+      maxMembers: 10,
       atCapacity: true,
     });
     expect(reply.json.clubs.atCapacity).toBe(1);
@@ -133,7 +133,7 @@ describe('managed operator statistics', () => {
     expect(reply.json.perClub[0]).toMatchObject({
       plan: 'basic',
       ownerActive: true,
-      memberCount: 5,
+      memberCount: 10,
       maxMembers: 50,
       atCapacity: false,
     });
@@ -144,7 +144,7 @@ describe('managed operator statistics', () => {
     await patch(owner.id, { validUntil: expired });
     reply = await stats();
     expect(reply.json.owners).toEqual({ total: 1, trial: 0, basic: 1, active: 0, expired: 1 });
-    expect(reply.json.perClub[0]).toMatchObject({ ownerActive: false, memberCount: 5 });
+    expect(reply.json.perClub[0]).toMatchObject({ ownerActive: false, memberCount: 10 });
 
     // Expiry is judged on the request clock, not the wall clock.
     await patch(owner.id, { validUntil: UNTIL });

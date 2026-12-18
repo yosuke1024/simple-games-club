@@ -240,6 +240,18 @@ export class PassLedger {
     );
   }
 
+  // Only the unrevoked purchase ending at this exact boundary sets the grace period.
+  // Operator cutoffs and early refunds do not create or renew a grace period.
+  endingProduct(ownerId: string, until: string): string | null {
+    const row = this.db.get(
+      `SELECT product_id FROM managed_passes
+       WHERE owner_id = ? AND state = 'applied' AND ends_at = ? LIMIT 1`,
+      ownerId,
+      until,
+    );
+    return row ? String(row.product_id) : null;
+  }
+
   /** The input of the refund arithmetic, in its order. */
   appliedPassesOf(ownerId: string): AppliedPassRow[] {
     return this.db

@@ -27,6 +27,7 @@ import {
   FLOOR_CLUBS,
   FLOOR_MEMBERS,
   floorClubId,
+  graceUntil,
   isRequestId,
   lapsed,
   markStopped,
@@ -275,6 +276,13 @@ export function createManagedApi(options: {
           throw unauthorized('the owner access key has been replaced');
         return owner;
       };
+      // Old WebViews validate a 1×5 owner card strictly. The limit is only projected
+      // on that card. Membership, credentials and the actual admission checks never shrink.
+      const modern = request.header('accept')?.includes('sg=2') === true;
+      const ownerWithGrace = (owner: ManagedOwner) => {
+        const end = graceUntil(owner, passes?.ledger);
+        return { ...ownerShape(owner, request.now), ...(end ? { graceUntil: end } : {}) };
+      };
       const ownerSpace = async (id: string) => {
         // Directory acknowledgements can be lost after the tenant committed a join or
         // removal. Refresh the bounded set of ready clubs before deciding the benefit,
@@ -287,15 +295,21 @@ export function createManagedApi(options: {
           ownerAfterAwait(id);
         }
         const owner = ownerAfterAwait(id);
-        const clubs = store.clubs(id);
+        const legacy = owner.plan === 'trial' && !modern;
+        const clubs = store
+          .clubs(id)
+          .map((c) => (legacy && c.memberCount > 5 ? { ...c, memberCount: 5 } : c));
         const memberCount = clubs.reduce(
           (sum, club) => sum + (club.status === 'ready' ? club.memberCount : 0),
           0,
         );
         const plan = planOf(owner.plan);
         return {
-          owner: ownerShape(owner, request.now),
-          limits: { maxClubs: plan.maxClubs, maxMembersPerClub: plan.maxMembersPerClub },
+          owner: ownerWithGrace(owner),
+          limits: {
+            maxClubs: plan.maxClubs,
+            maxMembersPerClub: legacy ? 5 : plan.maxMembersPerClub,
+          },
           clubs: clubs.map((club) => clubShape(club, origin)),
           benefits: {
             adRemoval: {
@@ -360,9 +374,12 @@ export function createManagedApi(options: {
             throw forbidden('managed clubs are created by their contract holder');
           const use = entitledUse(method, apiPath);
           const floor = lapsed(holder, request.now) ? floorClubId(store.clubs(holder.id)) : null;
+          const inGrace =
+            floor !== null &&
+            (graceUntil(holder, passes?.ledger) ?? '') > request.now.toISOString();
           // Invites, records and the mark judge the directory's cached count; admissions
           // re-read the club's own count inside its mutation lock, just before the tenant.
-          if (use !== null && !active(holder, request.now)) {
+          if (use !== null && !active(holder, request.now) && !(inGrace && use === 'record')) {
             const within =
               floor === club.id &&
               (use === 'admission' ||
@@ -401,7 +418,7 @@ export function createManagedApi(options: {
             }
           }
           const stopped =
-            floor !== null && !(floor === club.id && club.memberCount <= FLOOR_MEMBERS);
+            floor !== null && !inGrace && !(floor === club.id && club.memberCount <= FLOOR_MEMBERS);
           const sync = changesDirectory(method, apiPath);
           const changesVisibility = method === 'PATCH' && apiPath === '/api/v1/settings';
           // A change waits behind the club's other changes. Read the client's body first,
@@ -702,7 +719,7 @@ export function createManagedApi(options: {
                 ownerAuth,
                 ownerAfterAwait,
                 ownerSpace,
-                ownerShape: (owner) => ownerShape(owner, request.now),
+                ownerShape: ownerWithGrace,
                 adminAuth,
                 readBody: async (limit) => {
                   bodyRead = true;

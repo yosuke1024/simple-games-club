@@ -9,6 +9,12 @@ import { ApiError, invalidRequest } from '../http/errors.js';
 import type { ManagedConfig } from './api.js';
 
 export type PassPlatform = 'ios' | 'android';
+export const SHORT_PASS = 'club_pass_30d';
+export const ANNUAL_PASS = 'club_pass_12m';
+export const DAY_MS = 86_400_000;
+export const passProducts = (annual: string) =>
+  annual === ANNUAL_PASS ? [annual, SHORT_PASS] : [annual];
+
 export type PassEnvironment = 'production' | 'test';
 /** The four call kinds of the verification service; each has its own budget there. */
 export type PassKind = 'activate' | 'preconsume' | 'recheck' | 'recover';
@@ -64,7 +70,6 @@ export const RECHECK_RETRY_MS = 86_400_000;
  */
 export const LAST_ISO = '9999-12-31T23:59:59.999Z';
 
-const DAY_MS = 86_400_000;
 const HOUR_MS = 3_600_000;
 const PASS_DEFAULT_PROOF_HOURS = 24;
 const PASS_MAX_PROOF_HOURS = 8_760;
