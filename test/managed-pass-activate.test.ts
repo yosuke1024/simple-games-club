@@ -206,6 +206,7 @@ describe('GET /passes', () => {
       purchasable: true,
       products: { ios: PRODUCT, android: PRODUCT },
       shortProducts: { ios: 'club_pass_30d', android: 'club_pass_30d' },
+      weekProducts: { ios: 'club_pass_7d', android: 'club_pass_7d' },
       binding: expect.stringMatching(UUID),
       passes: [],
       owner: { id: who.id, plan: 'trial', validUntil: null, status: 'active' },
@@ -335,6 +336,33 @@ describe('POST /passes/activate applies a purchase', () => {
     expect((await join('Eleventh')).status).toBe(201);
   });
 
+  it('grants seven days once and starts the next term from expiry during the one-day grace', async () => {
+    await start();
+    const who = await owner();
+    await buy(who, android(TOKEN), { impossibleProductId: 'club_pass_7d' });
+    expect(await ownerOf(who)).toMatchObject({
+      validUntil: '2026-09-16T09:00:00.000Z',
+      graceUntil: '2026-09-17T09:00:00.000Z',
+    });
+    expect((await activate(who, android(TOKEN))).json.result).toBe('already-applied');
+    at('2026-09-17T08:59:59.999Z');
+    await buy(who, android(TOKEN_2), { impossibleProductId: 'club_pass_30d' });
+    expect(await ownerOf(who)).toMatchObject({
+      validUntil: '2026-10-16T09:00:00.000Z',
+      graceUntil: '2026-10-23T09:00:00.000Z',
+    });
+  });
+  it('restarts at verification once the one-day grace ends', async () => {
+    await start();
+    const who = await owner();
+    await buy(who, android(TOKEN), { impossibleProductId: 'club_pass_7d' });
+    at('2026-09-17T09:00:00.000Z');
+    await buy(who, android(TOKEN_2), { impossibleProductId: 'club_pass_7d' });
+    expect(await ownerOf(who)).toMatchObject({
+      validUntil: '2026-09-24T09:00:00.000Z',
+      graceUntil: '2026-09-25T09:00:00.000Z',
+    });
+  });
   it('grants exactly 30 days, keeps existing games for seven days and stops the second club at the cutoff', async () => {
     await start();
     const who = await owner();

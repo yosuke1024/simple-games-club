@@ -16,6 +16,7 @@ import {
   addUtcMonths,
   DAY_MS,
   SHORT_PASS,
+  WEEK_PASS,
   ANNUAL_PASS,
   passProducts,
   addressKey,
@@ -118,8 +119,8 @@ export function applyBody(
       ? owner.validUntil
       : at;
   const endsAt =
-    v.productId === SHORT_PASS
-      ? new Date(Date.parse(startsAt) + 30 * DAY_MS).toISOString()
+    v.productId === SHORT_PASS || v.productId === WEEK_PASS
+      ? new Date(Date.parse(startsAt) + (v.productId === WEEK_PASS ? 7 : 30) * DAY_MS).toISOString()
       : addUtcMonths(startsAt, 12);
   ledger.insertApplied({
     id: v.id,
@@ -510,7 +511,10 @@ export function getPasses(ctx: PassContext): ApiResponse {
     ...(ctx.request.header('accept')?.includes('sg=2') &&
     settings.products.ios === ANNUAL_PASS &&
     settings.products.android === ANNUAL_PASS
-      ? { shortProducts: { ios: SHORT_PASS, android: SHORT_PASS } }
+      ? {
+          shortProducts: { ios: SHORT_PASS, android: SHORT_PASS },
+          weekProducts: { ios: WEEK_PASS, android: WEEK_PASS },
+        }
       : {}),
     binding,
     passes: passes(),

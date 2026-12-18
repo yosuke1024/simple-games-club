@@ -9,11 +9,12 @@ import { ApiError, invalidRequest } from '../http/errors.js';
 import type { ManagedConfig } from './api.js';
 
 export type PassPlatform = 'ios' | 'android';
+export const WEEK_PASS = 'club_pass_7d';
 export const SHORT_PASS = 'club_pass_30d';
 export const ANNUAL_PASS = 'club_pass_12m';
 export const DAY_MS = 86_400_000;
 export const passProducts = (annual: string) =>
-  annual === ANNUAL_PASS ? [annual, SHORT_PASS] : [annual];
+  annual === ANNUAL_PASS ? [annual, SHORT_PASS, WEEK_PASS] : [annual];
 
 export type PassEnvironment = 'production' | 'test';
 /** The four call kinds of the verification service; each has its own budget there. */

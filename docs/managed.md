@@ -253,7 +253,7 @@ holder cannot be removed by a delegated owner. Renewing re-enables usage without
 creating a new club. The client retains a bounded outbox while hosting is
 inactive rather than spending all retry attempts.
 
-A verified `club_pass_30d` keeps existing games and record submission open for seven days after expiry. A verified `club_pass_12m` does so for 30 days. Only the last applied period matching the current expiry supplies `owner.graceUntil`. The advertising benefit expires on time. New invitations, joins and club creation are subject to the free limits from expiry. After grace, members and history remain readable.
+A verified `club_pass_7d` grants seven days and keeps existing play open for 24 hours after expiry. A verified `club_pass_30d` keeps existing games and record submission open for seven days after expiry. A verified `club_pass_12m` does so for 30 days. Only the last applied period matching the current expiry supplies `owner.graceUntil`. The advertising benefit expires on time. New invitations, joins and club creation are subject to the free limits from expiry. After grace, members and history remain readable.
 
 An expired Basic contract keeps what Trial allows on one club, its floor club: the
 holder's oldest ready club, or its oldest reserved club when none is ready. While the
@@ -325,7 +325,7 @@ No background owner polling is added. Existing bought ad removal remains indepen
 
 ## 12-month pass
 
-The same verifier and ledger support the non-renewing 30-day pass. With the standard annual product settings and `Accept: application/json; sg=2`, the service returns both `products` (annual) and `shortProducts` (30-day). Both grant the same Basic capacity. Only store-verified product IDs set the period. Older clients still receive a 5-seat legacy Free card with its count capped for their strict parser. Membership and actual free capacity are ten including the owner.
+The same verifier and ledger support non-renewing 7-day and 30-day passes. With the standard annual product settings and `Accept: application/json; sg=2`, the service returns `products` (annual), `shortProducts` (30-day) and `weekProducts` (7-day). All three grant the same Basic capacity. Only store-verified product IDs set the period. Older clients still receive a 5-seat legacy Free card with its count capped for their strict parser. Membership and actual free capacity are ten including the owner.
 
 `wrangler.toml` and `wrangler.staging.toml` bind `PASS_VERIFIER` to remote-signaling
 and set the non-secret pass variables; the pass is enabled on a deployment only once
