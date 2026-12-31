@@ -2,6 +2,8 @@
  * What an expired Basic contract keeps: what Trial allows, on one club (plan §3.2, decision 2).
  * Trial, valid contracts, Public clubs and a self-hosted server never reach these rules.
  */
+import { ANNUAL_PASS, DAY_MS, SHORT_PASS, WEEK_PASS } from './pass.js';
+import type { PassLedger } from './passLedger.js';
 import { TRIAL_PLAN } from './plans.js';
 import type { ManagedClub, ManagedOwner } from './store.js';
 
@@ -40,4 +42,17 @@ export function markStopped(text: string): string {
   if (typeof club !== 'object' || club === null || Array.isArray(club)) return text;
   (club as Record<string, unknown>).stopped = true;
   return JSON.stringify(answer);
+}
+
+export function graceUntil(owner: ManagedOwner, ledger?: PassLedger): string | null {
+  if (owner.plan !== 'basic' || !owner.validUntil || !ledger) return null;
+  const products = ledger.graceProducts(owner.id, owner.validUntil);
+  const days = products.includes(ANNUAL_PASS)
+    ? 30
+    : products.includes(SHORT_PASS)
+      ? 7
+      : products.includes(WEEK_PASS)
+        ? 1
+        : 0;
+  return days ? new Date(Date.parse(owner.validUntil) + days * DAY_MS).toISOString() : null;
 }

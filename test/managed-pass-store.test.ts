@@ -219,6 +219,7 @@ const PASS_OBJECTS = [
   'managed_pass_marks_pass',
   'managed_passes',
   'managed_passes_due',
+  'managed_passes_expiry',
   'managed_passes_order',
   'managed_passes_owner',
 ];

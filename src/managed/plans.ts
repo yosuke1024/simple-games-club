@@ -1,6 +1,6 @@
 /** Contract capacities, not prices. Plus and MAX remain future definitions. */
 export const MANAGED_PLANS = [
-  { id: 'trial', maxMembersPerClub: 5, maxClubs: 1, available: true },
+  { id: 'trial', maxMembersPerClub: 10, maxClubs: 1, available: true },
   { id: 'basic', maxMembersPerClub: 50, maxClubs: 3, available: true },
   { id: 'plus', maxMembersPerClub: 100, maxClubs: 5, available: false },
   { id: 'max', maxMembersPerClub: null, maxClubs: 100, available: false },

@@ -51,13 +51,47 @@ async function makePublic(club: { path: string; token: string }, approvalRequire
 }
 
 beforeEach(async () => {
-  server = await startServer({ managed: true });
+  server = await startServer({ managed: true, corsOrigins: ['https://pixapps.ai'] });
 });
 afterEach(async () => {
   await server?.close();
 });
 
 describe('managed Trial', () => {
+  it('allows browser membership and existing owner access but rejects browser registration, creation and passes', async () => {
+    const headers = { Origin: 'https://pixapps.ai' };
+    const token = key();
+    expect((await server.api(`${ROOT}/trial`, { headers, token, body: {} })).status).toBe(403);
+    expect(
+      (
+        await server.api(`${ROOT}/trial`, {
+          headers: { Origin: 'capacitor://localhost' },
+          token,
+          body: {},
+        })
+      ).status,
+    ).toBe(201);
+    expect(
+      (
+        await server.api(`${ROOT}/clubs`, {
+          headers,
+          token,
+          body: { name: 'Friends', nickname: 'Host', clientId: 'first-club' },
+        })
+      ).status,
+    ).toBe(403);
+    expect((await server.api(`${ROOT}/passes`, { headers, token })).status).toBe(403);
+    expect((await server.api(`${ROOT}/passes/activate`, { headers, token, body: {} })).status).toBe(
+      403,
+    );
+    const club = await create(token);
+    await makePublic(club);
+    expect((await server.api(`${ROOT}/owner`, { headers, token })).status).toBe(200);
+    expect((await server.api(`${ROOT}/directory`, { headers })).status).toBe(200);
+    expect(
+      (await server.api(club.path + '/join', { headers, body: { nickname: 'Guest' } })).status,
+    ).toBe(201);
+  });
   it('bootstraps once from a client-held key and retries without losing the entitlement', async () => {
     const token = key();
     const replies = await Promise.all([
@@ -123,7 +157,7 @@ describe('managed Trial', () => {
     await trial();
   });
 
-  it('reserves only one club and admits at most five members including the holder', async () => {
+  it('reserves only one club and admits at most ten members including the holder', async () => {
     const owner = await trial();
     const clubs = await Promise.all(
       ['first-club', 'second-club'].map((clientId) =>
@@ -138,7 +172,7 @@ describe('managed Trial', () => {
     const ready = clubs.find((reply) => reply.status === 201)!;
     const club = { path: `/clubs/${ready.json.club.id}/api/v1`, token: ready.json.memberToken };
     await makePublic(club);
-    for (let i = 0; i < 3; i++) {
+    for (let i = 0; i < 8; i++) {
       expect(
         (await server.api(`${club.path}/join`, { body: { nickname: `Friend${i}` } })).status,
       ).toBe(201);
@@ -158,22 +192,25 @@ describe('managed Trial', () => {
     });
     expect(forged.status).toBe(409);
     expect(forged.json.error.code).toBe('too_many_members');
-    const space = await server.api(`${ROOT}/owner`, { token: owner.token });
+    const space = await server.api(`${ROOT}/owner`, {
+      token: owner.token,
+      headers: { Accept: 'application/json; sg=2' },
+    });
     expect(space.json.clubs).toHaveLength(1);
-    expect(space.json.clubs[0].memberCount).toBe(5);
+    expect(space.json.clubs[0].memberCount).toBe(10);
     expect(space.json.benefits.adRemoval).toEqual({
       requiredMembers: 50,
-      memberCount: 5,
+      memberCount: 10,
       active: false,
       validUntil: null,
     });
   });
 
-  it('rechecks the fifth seat on approval and excludes unapproved requests', async () => {
+  it('rechecks the tenth seat on approval and excludes unapproved requests', async () => {
     const owner = await trial();
     const club = await create(owner.token);
     await makePublic(club);
-    for (let i = 0; i < 3; i++) {
+    for (let i = 0; i < 8; i++) {
       expect(
         (await server.api(`${club.path}/join`, { body: { nickname: `Friend${i}` } })).status,
       ).toBe(201);
@@ -186,9 +223,13 @@ describe('managed Trial', () => {
     );
     expect(pending.map((reply) => reply.status)).toEqual([202, 202]);
     expect(
-      (await server.api(`${ROOT}/owner`, { token: owner.token })).json.benefits.adRemoval
-        .memberCount,
-    ).toBe(4);
+      (
+        await server.api(`${ROOT}/owner`, {
+          token: owner.token,
+          headers: { Accept: 'application/json; sg=2' },
+        })
+      ).json.benefits.adRemoval.memberCount,
+    ).toBe(9);
     const approved = await Promise.all(
       pending.map((reply) =>
         server.api(`${club.path}/join-requests/${reply.json.request.id}/approve`, {
@@ -199,9 +240,13 @@ describe('managed Trial', () => {
     );
     expect(approved.map((reply) => reply.status).sort()).toEqual([200, 409]);
     expect(
-      (await server.api(`${ROOT}/owner`, { token: owner.token })).json.benefits.adRemoval
-        .memberCount,
-    ).toBe(5);
+      (
+        await server.api(`${ROOT}/owner`, {
+          token: owner.token,
+          headers: { Accept: 'application/json; sg=2' },
+        })
+      ).json.benefits.adRemoval.memberCount,
+    ).toBe(10);
   });
 
   it('upgrades the existing clubs and records to Basic while preserving all keys across restart', async () => {

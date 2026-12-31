@@ -191,11 +191,11 @@ function accepted(reply: Reply, memberIds: string[]): boolean {
 }
 
 describe('the floor after a Basic contract expires', { timeout: 30_000 }, () => {
-  it('keeps the oldest club usable within five members and stops the second club', async () => {
+  it('keeps the oldest club usable within ten members and stops the second club', async () => {
     const owner = await grant('billing_floor_1');
     const a = await create(owner, 'floor-club-a');
     const b = await create(owner, 'floor-club-b');
-    await grow(a, 4);
+    await grow(a, 9);
     await setUntil(owner, EXPIRED);
 
     expect(await listed()).toEqual([a.id]);
@@ -223,9 +223,9 @@ describe('the floor after a Basic contract expires', { timeout: 30_000 }, () => 
     expect((await server.api(`${b.path}/club`, { token: b.token })).status).toBe(200);
 
     // Four members: one more may join. Five: records and listing go on, admissions stop.
-    const fifth = await join(a);
-    expect(fifth.status).toBe(201);
-    admit(a, fifth);
+    const tenth = await join(a);
+    expect(tenth.status).toBe(201);
+    admit(a, tenth);
     refused(await join(a));
     refused(await invite(a));
     expect((await record(a)).status).toBe(201);
@@ -247,9 +247,9 @@ describe('the floor after a Basic contract expires', { timeout: 30_000 }, () => 
     ).toBe(201);
     expect(await listed()).toEqual([a.id]);
 
-    // Six members (joined while valid): the floor club stops too, until it is back at five.
+    // Eleven members (joined while valid): the floor club stops too, until it is back at ten.
     await setUntil(owner, UNTIL);
-    await grow(a, 6);
+    await grow(a, 11);
     await setUntil(owner, EXPIRED);
     refused(await record(a));
     refused(await invite(a));
@@ -264,7 +264,7 @@ describe('the floor after a Basic contract expires', { timeout: 30_000 }, () => 
   it("admits against the club's own count inside its lock, joins and approvals alike", async () => {
     const owner = await grant('billing_floor_2');
     const a = await create(owner, 'lock-club-a');
-    await grow(a, 4);
+    await grow(a, 9);
     await setUntil(owner, EXPIRED);
     const both = await Promise.all([join(a), join(a)]);
     expect(both.map((reply) => reply.status).sort()).toEqual([201, 403]);
@@ -359,7 +359,7 @@ describe('the floor after a Basic contract expires', { timeout: 30_000 }, () => 
       await create(owner, 'valid-club-b'),
       await create(owner, 'valid-club-c'),
     ];
-    await grow(clubs[0]!, 6);
+    await grow(clubs[0]!, 11);
     for (const club of clubs) {
       expect((await record(club)).status).toBe(201);
       expect((await invite(club)).status).toBe(201);
@@ -396,7 +396,10 @@ describe("a retried approval at the floor's member limit", { timeout: 30_000 }, 
     return reply.json.map((request: { id: string }) => request.id);
   };
   const memberCount = async (owner: { token: string }, club: Club): Promise<number> => {
-    const reply = await server.api(`${ROOT}/owner`, { token: owner.token });
+    const reply = await server.api(`${ROOT}/owner`, {
+      token: owner.token,
+      headers: { Accept: 'application/json; sg=2' },
+    });
     expect(reply.status).toBe(200);
     return reply.json.clubs.find((item: { id: string }) => item.id === club.id).memberCount;
   };
@@ -406,35 +409,35 @@ describe("a retried approval at the floor's member limit", { timeout: 30_000 }, 
     return reply.json.request.id;
   };
   /** An expired Basic holder's floor club that requires approval, with four members. */
-  async function floorOfFour(reference: string) {
+  async function floorOfNine(reference: string) {
     const owner = await grant(reference);
     const a = await create(owner, `${reference}-club`);
-    await grow(a, 4);
+    await grow(a, 9);
     await settings(a, { visibility: 'public', approvalRequired: true });
     await setUntil(owner, EXPIRED);
     return { owner, a };
   }
 
-  it('answers the retry of an approval that made the fifth member as the first time', async () => {
-    const { owner, a } = await floorOfFour('billing_retry_1');
+  it('answers the retry of an approval that made the tenth member as the first time', async () => {
+    const { owner, a } = await floorOfNine('billing_retry_1');
     const id = await request(a);
     const first = await decide(a, id);
     expect(first.status).toBe(200);
     expect(first.json.status).toBe('approved');
-    expect(await memberCount(owner, a)).toBe(5);
+    expect(await memberCount(owner, a)).toBe(10);
     const again = await decide(a, id);
     expect(again.status).toBe(200);
     expect(again.text).toBe(first.text);
-    expect(await memberCount(owner, a)).toBe(5);
+    expect(await memberCount(owner, a)).toBe(10);
   });
 
-  it('refuses a pending request at five members and leaves it pending', async () => {
-    const { owner, a } = await floorOfFour('billing_retry_2');
+  it('refuses a pending request at ten members and leaves it pending', async () => {
+    const { owner, a } = await floorOfNine('billing_retry_2');
     const first = await request(a);
     const second = await request(a);
     expect((await decide(a, first)).status).toBe(200);
     refused(await decide(a, second));
-    expect(await memberCount(owner, a)).toBe(5);
+    expect(await memberCount(owner, a)).toBe(10);
     expect(await pendingIds(a)).toEqual([second]);
 
     // A segment that is not an id as the club writes it is refused without asking.
@@ -442,14 +445,14 @@ describe("a retried approval at the floor's member limit", { timeout: 30_000 }, 
     expect(encoded).not.toBe(second);
     refused(await decide(a, encoded));
     refused(await decide(a, `${second}.`));
-    expect(await memberCount(owner, a)).toBe(5);
+    expect(await memberCount(owner, a)).toBe(10);
     expect(await pendingIds(a)).toEqual([second]);
 
     // A member who is not an owner learns nothing about the pending list.
     const member = await decide(a, second, 'approve', a.members[1]!.token);
     refused(member);
     expect(member.text).not.toContain(second);
-    expect(await memberCount(owner, a)).toBe(5);
+    expect(await memberCount(owner, a)).toBe(10);
 
     // The owner can still see it and reject it.
     const rejected = await decide(a, second, 'reject');
@@ -458,8 +461,8 @@ describe("a retried approval at the floor's member limit", { timeout: 30_000 }, 
     expect(await pendingIds(a)).toEqual([]);
   });
 
-  it("passes a decided or unknown request at five members to the club's own answer", async () => {
-    const { owner, a } = await floorOfFour('billing_retry_3');
+  it("passes a decided or unknown request at ten members to the club's own answer", async () => {
+    const { owner, a } = await floorOfNine('billing_retry_3');
     const first = await request(a);
     const second = await request(a);
     expect((await decide(a, first)).status).toBe(200);
@@ -470,7 +473,7 @@ describe("a retried approval at the floor's member limit", { timeout: 30_000 }, 
     const unknown = await decide(a, 'jr_fakeunknown0');
     expect(unknown.status).toBe(404);
     expect(unknown.json.error.code).toBe('not_found');
-    expect(await memberCount(owner, a)).toBe(5);
+    expect(await memberCount(owner, a)).toBe(10);
     refused(await join(a));
   });
 
@@ -489,18 +492,18 @@ describe("a retried approval at the floor's member limit", { timeout: 30_000 }, 
     expect(trial.status).toBe(201);
     const holder = { id: trial.json.owner.id as string, token: key };
     const t = await create(holder, 'retry-trial-club');
-    await grow(t, 4);
+    await grow(t, 9);
     await settings(t, { visibility: 'public', approvalRequired: true });
-    const fifth = await request(t);
+    const tenth = await request(t);
     const sixth = await request(t);
-    const admitted = await decide(t, fifth);
+    const admitted = await decide(t, tenth);
     expect(admitted.status).toBe(200);
-    expect(await memberCount(holder, t)).toBe(5);
-    expect((await decide(t, fifth)).text).toBe(admitted.text);
+    expect(await memberCount(holder, t)).toBe(10);
+    expect((await decide(t, tenth)).text).toBe(admitted.text);
     const full = await decide(t, sixth);
     expect(full.status).toBe(409);
     expect(full.json.error.code).toBe('too_many_members');
-    expect(await memberCount(holder, t)).toBe(5);
+    expect(await memberCount(holder, t)).toBe(10);
   });
 });
 
@@ -541,7 +544,7 @@ describe("the floor's join limit and owner check", { timeout: 30_000 }, () => {
   it('answers the eleventh join from one address 429 before asking the club', async () => {
     const owner = await grant('billing_limit_1');
     const a = await create(owner, 'limit-club-a');
-    await grow(a, 5);
+    await grow(a, 10);
     await setUntil(owner, EXPIRED);
     const attempt = () =>
       server.api(`${a.path}/join`, {
@@ -554,14 +557,14 @@ describe("the floor's join limit and owner check", { timeout: 30_000 }, () => {
     expect(limited.json.error.code).toBe('rate_limited');
     const portfolio = await server.api(`${ROOT}/owner`, { token: owner.token });
     expect(portfolio.json.clubs.find((club: { id: string }) => club.id === a.id).memberCount).toBe(
-      5,
+      10,
     );
   });
 
   it("answers an owner's sixty-first refused approval in a minute 429", async () => {
     const owner = await grant('billing_limit_2');
     const a = await create(owner, 'approval-limit-club');
-    await grow(a, 5);
+    await grow(a, 10);
     await settings(a, { visibility: 'public', approvalRequired: true });
     const pending = await join(a);
     expect(pending.status).toBe(202);
@@ -579,7 +582,7 @@ describe("the floor's join limit and owner check", { timeout: 30_000 }, () => {
     expect(requests.json.map((request: { id: string }) => request.id)).toEqual([id]);
     const portfolio = await server.api(`${ROOT}/owner`, { token: owner.token });
     expect(portfolio.json.clubs.find((club: { id: string }) => club.id === a.id).memberCount).toBe(
-      5,
+      10,
     );
   });
 });
@@ -589,7 +592,7 @@ describe('the stopped mark on the membership answer', { timeout: 30_000 }, () =>
     const owner = await grant('billing_mark_1');
     const a = await create(owner, 'mark-club-a');
     const b = await create(owner, 'mark-club-b');
-    await grow(a, 6);
+    await grow(a, 11);
     await grow(b, 2);
     await setUntil(owner, EXPIRED);
 
@@ -616,7 +619,7 @@ describe('the stopped mark on the membership answer', { timeout: 30_000 }, () =>
     expect(unauthenticated.status).toBe(401);
     expect(unauthenticated.text).not.toContain('stopped');
 
-    // The floor club is stopped at six members and unmarked again at five.
+    // The floor club is stopped at eleven members and unmarked again at ten.
     expect(
       accepted(
         await membership(a),
