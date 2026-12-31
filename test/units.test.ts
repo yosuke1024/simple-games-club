@@ -79,6 +79,22 @@ describe('resultRank (club.md §5-3)', () => {
     expect(contractOf('sudoku')).toEqual({ order: 'elapsedSeconds', direction: 'asc' });
   });
 
+  it('ranks preview records by strokes, time and the human score only', () => {
+    expect(resultRank('shisen-sho', 'completed', { elapsedSeconds: 84, hints: 2 })).toEqual({
+      rankClass: 0,
+      rankKey: 84,
+    });
+    expect(resultRank('mini-golf', 'completed', { score: 4 })).toEqual({
+      rankClass: 0,
+      rankKey: 4,
+    });
+    expect(resultRank('koi-koi', 'completed', { score: 3, cpuScore: 8 })).toEqual({
+      rankClass: 0,
+      rankKey: -3,
+    });
+    for (const id of ['go-9x9', 'shogi']) expect(contractOf(id)).toBeUndefined();
+  });
+
   it('knows the fourteen games decision 57 added, and none of the 31 it keeps out', () => {
     const added: [string, string, 'asc' | 'desc'][] = [
       ['unblock-puzzle', 'elapsedSeconds', 'asc'],

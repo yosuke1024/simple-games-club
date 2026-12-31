@@ -272,6 +272,8 @@ Points the implementation settles within the contract:
   below the page it is appended after the page's rows (so up to 201 rows). The order is
   kept in `results.rank_class` / `rank_key` (schema 5) and an index over them; a change
   to `src/contracts/games.ts` needs a schema bump that calls `rerankResults`.
+  Schema 9 adds Koi-Koi, Shisen-Sho and daily Mini Golf. Upgrade before
+  distributing the internal app. See [the rollout and recovery notes](docs/cloudflare.md#2026-12-31-schema-9-internal-game-preview).
 - `GET /public` is the landing page's excerpt (club.md §18): the top three completed
   results of each challenge tagged with that `daily`, ordered by the game's axis from
   `src/contracts/games.ts` (a game it does not know lists no `top`), and the eight

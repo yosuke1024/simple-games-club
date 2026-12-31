@@ -55,6 +55,46 @@ const results = async (session: Session, id: string): Promise<Row[]> => {
 };
 const names = (rows: Row[]) => rows.map((row) => row.nickname);
 
+it('meets on the same daily hole or tile deal, counts the first finish and orders by strokes or time', async () => {
+  server = await startServer();
+  const [owner, member] = await club(['Mai']);
+  const daily = '2026-12-31';
+  for (const [gameId, boardDigest, params, first, second] of [
+    ['mini-golf', 'mg1:abca4bbe', {}, { score: 4 }, { score: 3 }],
+    [
+      'shisen-sho',
+      'sz1:09c48987',
+      { size: '8x8' },
+      { elapsedSeconds: 82, hints: 0 },
+      { elapsedSeconds: 71, hints: 2 },
+    ],
+  ] as const) {
+    const send = (player: Session, facts: Record<string, number>) =>
+      server.api('/api/v1/challenges', {
+        token: player.token,
+        body: {
+          gameId,
+          contractVersion: 1,
+          boardDigest,
+          daily,
+          params,
+          seed: gameId + '-daily-' + daily,
+          title: null,
+          result: { outcome: 'completed', facts },
+        },
+      });
+    const opened = await send(owner!, first);
+    expect(opened.status).toBe(201);
+    const joined = await send(member!, second);
+    expect(joined.status).toBe(200);
+    expect(joined.json.id).toBe(opened.json.id);
+    expect((await send(owner!, second)).status).toBe(409);
+    const table = await results(member!, opened.json.id);
+    expect(names(table)).toEqual(['Mai', 'Owner']);
+    expect(table.map((row) => row.facts)).toEqual([second, first]);
+  }
+});
+
 describe('GET /api/v1/challenges/:id/results — best first (club.md §5-3)', () => {
   it('orders a lower-is-better game by its axis, ties by arrival', async () => {
     server = await startServer();

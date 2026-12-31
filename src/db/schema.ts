@@ -14,7 +14,7 @@
 import { OWNER_RECORDS_SQL } from './ownerRecordsSchema.js';
 import { POLICY_SQL } from './policySchema.js';
 
-export const SCHEMA_VERSION = 8;
+export const SCHEMA_VERSION = 9;
 
 /*
  * v2 (the Public deployment, club.md §5-4): `challenges.daily` tags a board as
@@ -75,6 +75,10 @@ export const SCHEMA_VERSION = 8;
  * sort by its axis. `upgradeToV8` (src/db/driver.ts) runs `rerankResults` over every stored
  * result, which rewrites only the rows whose rank changed. No ranking row needs it:
  * `POST /rankings/results` refuses a game without a contract, so those tables start empty.
+ *
+ * v9 (club.md §6-1, the five preview games): Shisen-Sho, Mini Golf and
+ * Koi-Koi gain axes. Only their challenge results need reclassification.
+ * Shogi and Go remain online match results, outside the record tables.
  */
 
 /**

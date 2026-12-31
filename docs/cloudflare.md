@@ -439,6 +439,32 @@ contracts is a schema change", above), so this is schema 8:
   schema 8, a ranking result of one of them is refused with `400 invalid_request` and the
   client does not resend it.
 
+### 2026-12-31 (schema 9, internal game preview)
+
+The preview adds three record contracts (app `docs/architecture/club.md` §6-1).
+Koi-Koi compares total points, higher first, with 3, 6 and 12 deals in separate
+tables. Shisen-Sho compares elapsed seconds, lower first, by board size or
+daily deal. Mini Golf compares strokes on the same daily hole, lower first.
+Shogi and 9×9 Go participate through online matches only.
+
+- Deploy the server before distributing the internal client. An older server
+  rejects a ranking for an unknown game with `400 invalid_request`. The client
+  will discard that submission.
+- `upgradeToV9` changes no tables or indexes. On the first request to each
+  club, SQLite selects only challenge results for the three IDs, with the
+  existing game and challenge indexes available. The migration recalculates
+  rank class and key and updates only changed rows. It preserves facts, time,
+  sequence and member identity. Running it again produces the same order.
+- Record a recovery point before rollout. A server expecting schema 8 will
+  refuse a club that has upgraded to schema 9. Prefer a forward fix. Restoring
+  a pre-upgrade backup to roll back may lose newer submissions.
+- `test/migrate.test.ts` covers the v8 upgrade on Node, including missing
+  facts, played results and unaffected games. A separate local workerd check
+  started the previous Worker (d4fd174), stored ten results in five challenges
+  and restarted against the same SQLite directory with the new bundle. Only
+  the three new contracts changed order. A second restart preserved the rows
+  and an idempotent retry kept one ranking entry.
+
 ## 4. Where the free plan's ceilings fall (arithmetic, not a forecast)
 
 _2026-12-04: this section is the arithmetic of a free-plan deployment. club.pixapps.ai is
