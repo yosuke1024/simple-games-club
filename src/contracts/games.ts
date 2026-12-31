@@ -53,6 +53,7 @@ export const GAME_CONTRACTS: Readonly<Record<string, GameContract>> = Object.fro
     'pipe-link',
     'make-the-target',
     'tangram',
+    'shisen-sho',
   ]),
   ...of('moves', 'asc', [
     'water-sort',
@@ -83,9 +84,10 @@ export const GAME_CONTRACTS: Readonly<Record<string, GameContract>> = Object.fro
     'bounce-up',
     'invaders', // the id of Formation Fire
     'scopa',
+    'koi-koi',
   ]),
-  // Hearts is scored like golf: fewer points win.
-  ...of('score', 'asc', ['hearts']),
+  // Fewer points (Hearts) or total strokes (the shared daily hole) win.
+  ...of('score', 'asc', ['hearts', 'mini-golf']),
 ]);
 
 /**

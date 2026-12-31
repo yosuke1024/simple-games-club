@@ -46,6 +46,39 @@ const deleteEntry = (session: Session | undefined, id: string, path = 'sudoku/ha
   server.api(`/api/v1/rankings/${path}/entries/${id}`, { method: 'DELETE', token: session?.token });
 
 describe('POST /api/v1/rankings/results (club.md §16)', () => {
+  it('keeps Koi-Koi lengths and Shisen-Sho sizes apart and orders by a single displayed fact', async () => {
+    for (const [u, rounds, score, cpuScore] of [
+      [yoh, 3, 4, 0],
+      [ken, 3, 8, 12],
+      [mai, 12, 42, 8],
+    ] as const) {
+      const reply = await send(
+        u,
+        { score, cpuScore },
+        { gameId: 'koi-koi', params: { rounds }, paramsKey: 'rounds-' + rounds, boardDigest: null },
+      );
+      expect(reply.status).toBe(201);
+    }
+    expect(await rows(yoh, 'koi-koi/rounds-3', 'score')).toEqual(['Ken 8', 'Yoh 4']);
+    expect(await rows(mai, 'koi-koi/rounds-12', 'score')).toEqual(['Mai 42']);
+    for (const [u, size, elapsedSeconds, hints] of [
+      [yoh, '8x8', 59, 0],
+      [ken, '8x8', 56, 2],
+      [mai, '4x5', 19, 0],
+    ] as const) {
+      const reply = await send(
+        u,
+        { elapsedSeconds, hints },
+        { gameId: 'shisen-sho', params: { size }, paramsKey: size, boardDigest: null },
+      );
+      expect(reply.status).toBe(201);
+    }
+    expect(await rows(yoh, 'shisen-sho/8x8')).toEqual(['Ken 56', 'Yoh 59']);
+    expect(await rows(mai, 'shisen-sho/4x5')).toEqual(['Mai 19']);
+    for (const gameId of ['shogi', 'go-9x9'])
+      expect((await send(yoh, { score: 3 }, { gameId })).status).toBe(400);
+  });
+
   it('inserts a first row: 201, the facts echoed with the row id, no rank', async () => {
     const reply = await send(yoh, { elapsedSeconds: 300, mistakes: 1 });
     expect(reply.status).toBe(201);

@@ -12,6 +12,7 @@ import {
   upgradeToV5,
   upgradeToV6,
   upgradeToV8,
+  upgradeToV9,
   type SqlDriver,
   type SqlValue,
 } from '../src/db/driver.js';
@@ -177,7 +178,7 @@ describe('migrate() from schema 1', () => {
     migrate(d);
     migrate(d); // idempotent
 
-    expect(d.get(`SELECT value FROM meta WHERE key = 'schema_version'`)?.value).toBe('8');
+    expect(d.get(`SELECT value FROM meta WHERE key = 'schema_version'`)?.value).toBe('9');
     expect(d.get(`SELECT result_count, daily FROM challenges WHERE id = 'ch1'`)).toEqual({
       result_count: 2,
       daily: null,
@@ -211,7 +212,7 @@ describe('migrate() from schema 1', () => {
     migrate(d);
     migrate(d); // idempotent
 
-    expect(d.get(`SELECT value FROM meta WHERE key = 'schema_version'`)?.value).toBe('8');
+    expect(d.get(`SELECT value FROM meta WHERE key = 'schema_version'`)?.value).toBe('9');
     expect(d.get(`SELECT name FROM sqlite_master WHERE name = 'records'`)).toBeUndefined();
     expect(d.all(`SELECT * FROM ranking_entries`)).toEqual([]);
     expect(
@@ -651,7 +652,7 @@ describe('migrate() from schema 1', () => {
     migrate(d);
     migrate(d); // and again: nothing changes
 
-    expect(d.get(`SELECT value FROM meta WHERE key = 'schema_version'`)?.value).toBe('8');
+    expect(d.get(`SELECT value FROM meta WHERE key = 'schema_version'`)?.value).toBe('9');
     expect(d.all(`SELECT seq, member_id, value, client_id FROM ranking_entries`)).toEqual([
       { seq: 1, member_id: 'a', value: 300, client_id: null },
     ]);
@@ -721,7 +722,7 @@ describe('migrate() from schema 1', () => {
 
     migrate(d);
 
-    expect(d.get(`SELECT value FROM meta WHERE key = 'schema_version'`)?.value).toBe('8');
+    expect(d.get(`SELECT value FROM meta WHERE key = 'schema_version'`)?.value).toBe('9');
     const rankOf = (game: string, member: string) =>
       d.get(
         `SELECT rank_class, rank_key FROM results WHERE challenge_id = ? AND member_id = ?`,
@@ -759,9 +760,57 @@ describe('migrate() from schema 1', () => {
     };
     migrate(spy);
     upgradeToV8(spy);
+    upgradeToV9(spy);
     expect(writes).toEqual([]);
     expect(d.all(`SELECT seq, rank_class, rank_key FROM results ORDER BY seq`)).toEqual(before);
-    expect(d.get(`SELECT value FROM meta WHERE key = 'schema_version'`)?.value).toBe('8');
+    expect(d.get(`SELECT value FROM meta WHERE key = 'schema_version'`)?.value).toBe('9');
+  });
+
+  it('upgrades preview results from v8, preserving submission order, played entries and unrelated games', () => {
+    const d = openRaw();
+    migrate(d);
+    d.run(
+      `INSERT INTO members (id, nickname, role, joined_at, token_hash) VALUES ('a','A','member','t','h')`,
+    );
+    for (const [game, facts, outcome] of [
+      ['mini-golf', { score: 4 }, 'completed'],
+      ['shisen-sho', { elapsedSeconds: 53, hints: 1 }, 'completed'],
+      ['koi-koi', { score: 8, cpuScore: 11 }, 'completed'],
+      ['shogi', { score: 5 }, 'completed'],
+      ['go-9x9', { score: 30 }, 'completed'],
+      ['sudoku', { elapsedSeconds: 7 }, 'completed'],
+      ['wet', { score: 7 }, 'played'],
+      ['puzzle', { hints: 1 }, 'completed'],
+    ] as const) {
+      const id = game === 'wet' ? 'mini-golf' : game === 'puzzle' ? 'shisen-sho' : game;
+      d.run(
+        `INSERT INTO challenges (id, game_id, contract_version, params_json, seed, board_digest, created_by, created_at)
+        VALUES (?,?,1,'{}','s',?,'a','t')`,
+        game,
+        id,
+        'd-' + game,
+      );
+      d.run(
+        `INSERT INTO results (challenge_id, member_id, nickname, submitted_at, outcome, facts_json, rank_class, rank_key)
+         VALUES (?, 'a', 'A', 't', ?, ?, ?, NULL)`,
+        game,
+        outcome,
+        JSON.stringify(facts),
+        outcome === 'played' ? 2 : 1,
+      );
+    }
+    d.run(`UPDATE meta SET value = '8' WHERE key = 'schema_version'`);
+    const rows = () =>
+      d.all('SELECT seq, challenge_id,rank_class,rank_key,submitted_at FROM results ORDER BY seq');
+    const original = rows();
+    migrate(d);
+    expect(d.get(`SELECT value FROM meta WHERE key = 'schema_version'`)?.value).toBe('9');
+    const after = rows();
+    expect(after).toEqual(
+      original.map((r, i) => (i < 3 ? { ...r, rank_class: 0, rank_key: [4, 53, -8][i] } : r)),
+    );
+    upgradeToV9(d);
+    expect(rows()).toEqual(after);
   });
 
   it("reads a rank with two range counts and the member's rows off ranking_entries_member, never a scan or a sort", () => {

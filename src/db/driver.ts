@@ -66,6 +66,7 @@ export function migrate(db: SqlDriver): void {
   // creates these tables idempotently; existing member/result rows need no rewrite.
   if (stored < 7) db.run(`UPDATE meta SET value = '7' WHERE key = 'schema_version'`);
   if (stored < 8) upgradeToV8(db);
+  if (stored < 9) upgradeToV9(db);
   addRankingClientId(db);
   db.exec(RANKING_INDEX_SQL);
   db.exec(RANKING_CLIENT_INDEX_SQL);
@@ -236,6 +237,13 @@ export function upgradeToV8(db: SqlDriver): void {
   db.run(`UPDATE meta SET value = '8' WHERE key = 'schema_version'`);
 }
 
+// A v8 database could already hold daily challenge rows for an unknown
+// game. Reclassify only the new games, preserving sequence and timestamps.
+export function upgradeToV9(db: SqlDriver): void {
+  rerankResults(db, ['shisen-sho', 'mini-golf', 'koi-koi']);
+  db.run(`UPDATE meta SET value = '9' WHERE key = 'schema_version'`);
+}
+
 /**
  * `ranking_entries.client_id` (club.md §16-1, the result's idempotency key) belongs to the
  * v6 table itself, not to a version of its own: v6 was never deployed. A table `upgradeToV6`
@@ -255,10 +263,12 @@ function addRankingClientId(db: SqlDriver): void {
  * can never disagree. Writes only the rows whose rank changed, so it is cheap to run
  * again; a change to GAME_CONTRACTS must ship with a schema bump that calls it.
  */
-export function rerankResults(db: SqlDriver): void {
+export function rerankResults(db: SqlDriver, gameIds?: readonly string[]): void {
+  const filter = gameIds ? ' WHERE c.game_id IN (SELECT value FROM json_each(?))' : '';
   const rows = db.all(
     `SELECT r.seq, r.outcome, r.facts_json, r.rank_class, r.rank_key, c.game_id
-       FROM results r JOIN challenges c ON c.id = r.challenge_id`,
+       FROM results r JOIN challenges c ON c.id = r.challenge_id${filter}`,
+    ...(gameIds ? [JSON.stringify(gameIds)] : []),
   );
   for (const row of rows) {
     let facts: unknown = null;
